@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from mt5bot.advisor.redact import RedactingFormatter
-from mt5bot.config import Config, apply_overrides
+from mt5bot.config import Config, apply_overrides, resolve_config_path
 
 from .security import PanelSecurity
 from .server import PanelContext, heartbeat_loop, make_server
@@ -75,7 +75,7 @@ def start_demo(root: Path, speed: float, fast_forward: int) -> subprocess.Popen:
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     try:
-        cfg = Config.load(args.config)
+        cfg = Config.load(resolve_config_path(args.config, allow_example=args.demo))
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return EXIT_CONFIG

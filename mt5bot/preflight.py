@@ -12,7 +12,9 @@ import math
 import time
 from typing import Any, Callable, Optional
 
-from .account_mode import account_policy_problem, banner_data, banner_lines, money
+from .account_mode import banner_data, banner_lines, money
+from .broker.base import AccountSnapshot
+from .modes import evaluate_mode, refusal_text
 from .risk import RiskManager
 
 log = logging.getLogger("mt5_bot")
@@ -38,9 +40,10 @@ def run_preflight(bot: Any, clock: Callable[[], float] = time.monotonic) -> tupl
         out.append(f"O terminal não devolveu dados da conta: {bot._last_error()}. Inicie sessão numa conta.")
         return EXIT_STARTUP, "\n".join(out)
     bot.is_real = not bot._is_demo(acc)
-    problem = account_policy_problem(bot.cfg.account_mode, bot.is_real, bot.real_money_confirmed)
-    if problem:
-        out.append(problem)
+    decision = evaluate_mode(bot.cfg.mode, AccountSnapshot.from_raw(acc), bot._env, bot.cfg.expected_login,
+                             bot.cfg.min_balance_usd)
+    if not decision.allowed:
+        out.append(refusal_text(decision))
         return EXIT_SAFETY_STOP, "\n".join(out)
     from .core import broker as br
 
@@ -48,7 +51,7 @@ def run_preflight(bot: Any, clock: Callable[[], float] = time.monotonic) -> tupl
         == br.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING
     bot.risk = RiskManager(bot.cfg, bot.is_real)
     lim = bot.risk.limits
-    out.extend(banner_lines(banner_data(acc, bot.is_real, bot.cfg.account_mode, bot.hedging, lim, bot.cfg.dry_run)))
+    out.extend(banner_lines(banner_data(acc, bot.is_real, bot.cfg.mode, bot.hedging, lim, bot.cfg.dry_run)))
     out.extend(["", "Permissões:"])
     problems = 0
     checks = ((getattr(term, "connected", False), "terminal ligado à corretora",

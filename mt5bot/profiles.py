@@ -130,6 +130,8 @@ class EffectiveLimits:
     weekly_loss_pct: float = limits.MAX_WEEKLY_SOFT_LOSS_PCT
     explore_trades_day: int = 0
     explore_trades_week: int = 0
+    max_loss_money: Optional[float] = None        # risk_limits.max_loss_usd_per_trade (account money)
+    max_trades_per_day: Optional[int] = None      # entries per trading day (None: no count limit)
 
     @property
     def max_trade_risk_pct(self) -> float:
@@ -147,12 +149,14 @@ def effective_limits(cfg: Any, is_real: bool) -> EffectiveLimits:
     """Profile numbers, tightened by any user cap in config.json, clamped to the hard ceilings."""
     p = PROFILES[cfg.risk_profile]
     cap = cfg.capital
-    user_trade = cfg.risk_per_trade_pct_real if is_real else cfg.risk_per_trade_pct_demo
+    rl = cfg.risk_limits
+    legacy_trade = cfg.risk_per_trade_pct_real if is_real else cfg.risk_per_trade_pct_demo
+    user_trade = _cap(rl.risk_pct_per_trade, legacy_trade, limits.MAX_RISK_PER_TRADE_PCT)
     t3 = _cap(p.t3_risk_pct, user_trade, limits.MAX_RISK_PER_TRADE_PCT)
     t2 = min(p.t2_risk_pct, t3)
     t1 = _cap(p.t1_risk_pct, cfg.tiers.t1_risk_pct, t2, limits.MAX_EXPLORATION_TRADE_PCT)
     user_daily = cfg.max_daily_loss_pct_real if is_real else cfg.max_daily_loss_pct_demo
-    daily = _cap(p.daily_loss_pct, user_daily, limits.MAX_DAILY_LOSS_PCT)
+    daily = _cap(p.daily_loss_pct, user_daily, rl.max_daily_loss_pct, limits.MAX_DAILY_LOSS_PCT)
     open_risk = _cap(p.max_open_risk_pct, cfg.max_total_open_risk_pct, limits.MAX_TOTAL_OPEN_RISK_PCT)
     breaker = _cap(p.drawdown_breaker_pct, cfg.max_drawdown_from_peak_pct, limits.MAX_DRAWDOWN_FROM_PEAK_PCT)
     floor_dd = _cap(p.floor_drawdown_pct, cap.floor_drawdown_pct, breaker * 0.9)
@@ -164,7 +168,8 @@ def effective_limits(cfg: Any, is_real: bool) -> EffectiveLimits:
     t = cfg.tiers
     explore_day = _cap(explore_day, t.exploration_day_pct, limits.MAX_EXPLORATION_DAY_PCT)
     explore_week = _cap(explore_week, t.exploration_week_pct, limits.MAX_EXPLORATION_WEEK_PCT)
-    positions = min(p.max_positions, cfg.max_open_positions_total or p.max_positions, limits.MAX_OPEN_POSITIONS)
+    positions = min(p.max_positions, cfg.max_open_positions_total or p.max_positions,
+                    rl.max_open_positions or p.max_positions, limits.MAX_OPEN_POSITIONS)
     afford = _cap(t3 if cap.affordability_cap_pct is None else cap.affordability_cap_pct, t3,
                   limits.MAX_RISK_PER_TRADE_PCT)
     sizing, budget = cfg.sizing, cfg.budget
@@ -178,4 +183,7 @@ def effective_limits(cfg: Any, is_real: bool) -> EffectiveLimits:
     trades_week = p.explore_trades_week if budget.min_trades_per_week is None else budget.min_trades_per_week
     return EffectiveLimits(p.name, is_real, t1, t2, t3, daily, open_risk, breaker, floor_dd,
                            min(max(lock, 0.0), limits.MAX_LOCK_FRACTION), max(house, 1.0), kelly, explore_day,
-                           explore_week, t1, positions, afford, viable, weekly, trades_day, trades_week)
+                           explore_week, t1, positions, afford, viable, weekly, trades_day, trades_week,
+                           rl.max_loss_usd_per_trade,
+                           None if rl.max_trades_per_day is None
+                           else min(rl.max_trades_per_day, limits.MAX_TRADES_PER_DAY))

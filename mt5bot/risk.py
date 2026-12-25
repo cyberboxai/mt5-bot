@@ -26,7 +26,7 @@ import logging
 import math
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Optional, Sequence
@@ -84,6 +84,56 @@ def lots_for_risk(
     if lots < vmin:
         return 0.0
     return float(lots)
+
+
+SKIP_MIN_LOT = "SKIPPED: min_lot_risk_exceeds_limit"
+
+
+def _dec(value: Any) -> Decimal:
+    """Exact decimal of a float as it is printed (0.1 -> Decimal("0.1"), not 0.1000000000000000055...)."""
+    return Decimal(str(value))
+
+
+def loss_at_stop(stop_distance_price: float, tick_size: float, tick_value: float, lots: float) -> Decimal:
+    """Money lost if the stop is hit: ``stop_distance_price / tick_size * tick_value * lots``.
+
+    ``tick_value`` is in account currency per lot for one ``tick_size`` move. Decimal arithmetic,
+    so the result does not drift with float representation."""
+    size = _dec(tick_size)
+    if size <= 0:
+        raise ValueError(f"tick_size must be positive, got {tick_size!r}")
+    return abs(_dec(stop_distance_price)) / size * _dec(tick_value) * _dec(lots)
+
+
+@dataclass(frozen=True)
+class SizingDecision:
+    """Outcome of risk-based sizing. ``lots`` 0 means skip; ``reason`` then says why, with numbers."""
+
+    lots: float
+    risk_money: float          # money at risk with ``lots`` (0 when skipped)
+    allowed_money: float
+    min_lot_risk: float        # money at risk with the broker's minimum lot
+    reason: str = ""
+
+    @property
+    def skipped(self) -> bool:
+        return self.lots <= 0
+
+
+def size_for_risk(allowed_money: float, stop_distance_price: float, tick_size: float, tick_value: float,
+                  volume_min: float, volume_max: float, volume_step: float) -> SizingDecision:
+    """The largest lot whose loss at the stop fits ``allowed_money``, rounded DOWN to ``volume_step``.
+
+    Below ``volume_min`` the lot is never rounded up: the risk at ``volume_min`` is computed, and
+    the trade is skipped (``SKIPPED: min_lot_risk_exceeds_limit``) when it exceeds the allowance."""
+    per_lot = loss_at_stop(stop_distance_price, tick_size, tick_value, 1)
+    min_risk = float(per_lot * _dec(volume_min))
+    lots = lots_for_risk(allowed_money, float(per_lot), volume_min, volume_max, volume_step)
+    if lots > 0:
+        return SizingDecision(lots, float(per_lot * _dec(lots)), float(allowed_money), min_risk)
+    reason = (f"{SKIP_MIN_LOT}: minimum volume {volume_min} would risk {min_risk:.2f} > allowed "
+              f"{float(allowed_money):.2f} (stop {stop_distance_price}, loss per lot {float(per_lot):.2f})")
+    return SizingDecision(0.0, 0.0, float(allowed_money), min_risk, reason)
 
 
 @dataclass(frozen=True)
@@ -216,6 +266,7 @@ def plan_trade(
     loss_per_lot_fn: Optional[LossPerLotFn] = None,
     min_lot_cap_pct: Optional[float] = None,
     max_volume: Optional[float] = None,
+    max_risk_money: Optional[float] = None,
 ) -> PlanResult:
     """Turn a direction and volatility into SL, TP and a risk-capped volume.
 
@@ -227,6 +278,9 @@ def plan_trade(
     ``min_lot_cap_pct``: when the minimum lot risks more than ``risk_pct`` but no more than
     this cap (never above the hard ceiling), plan exactly the minimum lot and flag the plan as
     an exception. Without it, such a trade is refused (the default for backtests and shadow).
+
+    ``max_risk_money``: an absolute cap on the money at risk (``risk_limits.max_loss_usd_per_trade``);
+    it binds the normal size and the minimum-lot exception alike.
     """
     if side not in ("BUY", "SELL"):
         return PlanResult(None, f"invalid side {side!r}")
@@ -254,11 +308,13 @@ def plan_trade(
     if loss_per_lot_fn is not None:
         price_loss = loss_per_lot_fn(side, worst_entry, sl, 1.0)
     else:
-        price_loss = spec.money(abs(worst_entry - sl), 1.0)
+        price_loss = float(loss_at_stop(abs(worst_entry - sl), spec.tick_size, spec.tick_value, 1.0))
     if price_loss is None or not math.isfinite(price_loss) or price_loss <= 0:
         return PlanResult(None, f"cannot compute loss per lot ({price_loss!r})")
     loss_per_lot = price_loss + max(commission_per_lot, 0.0)
     risk_money = equity * risk_pct / 100.0
+    if max_risk_money is not None:
+        risk_money = min(risk_money, float(max_risk_money))
     # ``max_volume`` above the broker's volume_max lets a large account split one entry into a few
     # orders (see capital.split_volume); the total risk is still capped by ``risk_money``.
     volume = lots_for_risk(risk_money, loss_per_lot, spec.volume_min, max_volume or spec.volume_max, spec.volume_step)
@@ -266,11 +322,14 @@ def plan_trade(
         min_money = spec.volume_min * loss_per_lot
         min_pct = min_money / equity * 100.0
         cap = min(min_lot_cap_pct, limits.MAX_RISK_PER_TRADE_PCT) if min_lot_cap_pct is not None else None
-        if cap is not None and min_pct <= cap + 1e-12:
+        within_money = max_risk_money is None or min_money <= float(max_risk_money) + 1e-12
+        if cap is not None and min_pct <= cap + 1e-12 and within_money:
             return PlanResult(TradePlan(side, price, sl, tp, sl_points, tp_points, spec.volume_min, loss_per_lot,
                                         min_money, min_pct, exception=True))
-        return PlanResult(None, (f"minimum volume {spec.volume_min} would risk "
-                                 f"{min_money:.2f} ({min_pct:.3f}%) > allowed {risk_money:.2f}"))
+        return PlanResult(None, (f"{SKIP_MIN_LOT}: minimum volume {spec.volume_min} would risk "
+                                 f"{min_money:.2f} ({min_pct:.3f}%) > allowed {risk_money:.2f} "
+                                 f"({risk_pct:.3f}% of {equity:.2f}; stop {sl_points} points, "
+                                 f"loss per lot {loss_per_lot:.2f})"))
     return PlanResult(TradePlan(side, price, sl, tp, sl_points, tp_points, volume, loss_per_lot,
                                 risk_money, risk_pct))
 
@@ -369,6 +428,9 @@ class RiskManager:
             return False, f"{len(groups)} bot positions open (max {self.max_positions})"
         allowed_pct = self.allowed_risk_pct(ctx)
         allowed_risk = ctx.equity * allowed_pct / 100.0
+        money_cap = self.limits.max_loss_money
+        if money_cap is not None and plan.planned_risk > money_cap * (1 + 1e-9):
+            return False, (f"planned risk {plan.planned_risk:.2f} exceeds max_loss_usd_per_trade {money_cap:.2f}")
         # Martingale guard: size can only come from the sizer's fraction of current equity,
         # itself capped by the profile and the hard ceiling.
         if plan.planned_risk > allowed_risk * (1 + 1e-9) or plan.risk_pct > allowed_pct + 1e-9:
@@ -438,12 +500,30 @@ class GuardState:
     peak_equity: Optional[float] = None
     dd_halted: bool = False
     dd_tripped_at: Optional[str] = None
+    trades_today: int = 0
+
+
+def _days_between(earlier: str, later: str) -> int:
+    """Whole days between two ``YYYY-MM-DD`` keys; a large number if either does not parse."""
+    try:
+        return (date.fromisoformat(later) - date.fromisoformat(earlier)).days
+    except ValueError:
+        return 1 << 30
+
+
+def trading_day(utc_seconds: float, offset_hours: float) -> str:
+    """The trading day (ISO date) of a UTC instant, for a day that starts at 00:00 UTC+offset."""
+    moment = datetime.fromtimestamp(float(utc_seconds), tz=timezone.utc) + timedelta(hours=float(offset_hours))
+    return moment.date().isoformat()
 
 
 class EquityGuard:
-    """Daily loss limit and the equity drawdown circuit breaker, persisted atomically.
+    """Daily loss limit (kill switch), daily entry count and the drawdown breaker, persisted atomically.
 
-    The day key is the broker SERVER day. The drawdown breaker is the one place a human
+    The day key is the trading day the caller passes (``trading_day``: UTC plus a fixed offset).
+    The daily loss is measured on equity, so it counts realized AND floating P&L since the day's
+    first observation. When it trips, new entries are blocked until the next day; the guard closes
+    nothing. The counters live in ``risk_state.json``, so a restart does not reset them. The drawdown breaker is the one place a human
     is deliberately required: once tripped it stays halted until the file
     ``RESUME_REQUIRED.txt`` in the account state folder is deleted (``--resume`` does it).
     """
@@ -473,6 +553,9 @@ class EquityGuard:
                     raise TypeError(f"{name} must be a number")
             if not isinstance(state.daily_halted, bool) or not isinstance(state.dd_halted, bool):
                 raise TypeError("halt flags must be booleans")
+            if isinstance(state.trades_today, bool) or not isinstance(state.trades_today, int) \
+                    or state.trades_today < 0:
+                raise TypeError("trades_today must be a non-negative integer")
         except (OSError, ValueError, TypeError) as exc:
             # Refusing to start is safer than silently resetting the loss limits.
             raise ValueError(
@@ -489,8 +572,20 @@ class EquityGuard:
         if self.state.dd_halted:
             return "drawdown circuit breaker (delete RESUME_REQUIRED.txt or run --resume)"
         if self.state.daily_halted:
-            return "daily loss limit (resets on the next server day)"
+            return "daily loss limit: new entries blocked until the next trading day (open positions keep SL/TP)"
         return None
+
+    def trade_limit_reason(self, max_trades: Optional[int]) -> Optional[str]:
+        """Why a new entry is refused by the daily entry count, or None."""
+        if max_trades is None or self.state.trades_today < int(max_trades):
+            return None
+        return f"{self.state.trades_today} entries today (max_trades_per_day {int(max_trades)}); next trading day"
+
+    def record_entry(self) -> int:
+        """Count one sent entry on the current trading day. Saved at once (restart-safe)."""
+        self.state.trades_today += 1
+        self.save()
+        return self.state.trades_today
 
     def drawdown_pct(self, equity: float) -> float:
         peak = self.state.peak_equity
@@ -511,8 +606,12 @@ class EquityGuard:
         events: list[str] = []
         s = self.state
         changed = False
+        if s.day is not None and day < s.day and _days_between(day, s.day) <= 1:
+            # The day key moved back (the v4.3 switch from the server day to UTC+offset, or a clock
+            # step). Keep today's counters and any halt: a reset here would lift the kill switch early.
+            day = s.day
         if s.day != day:
-            s.day, s.start_equity, s.daily_halted = day, float(equity), False
+            s.day, s.start_equity, s.daily_halted, s.trades_today = day, float(equity), False, 0
             events.append("new_day")
             changed = True
         if s.dd_halted and not self.marker.exists():

@@ -1,10 +1,10 @@
-"""Which account the bot may trade: ``real`` (default), ``demo`` or ``auto``.
+"""Start-up banner and the real-money countdown acknowledgment.
 
-The account type always comes from ``account_info().trade_mode``, never from the server name.
-Wrong type: the bot refuses with exit code 3 and says, in PT-PT, what to do. The panel can show
-the mode but cannot change it: switching means restarting with the other launcher.
+Which account the bot may trade, and whether it may send at all, is decided by ``modes.py``
+(``dry_run`` by default, ``demo`` or ``live``). This module only shows the result: the banner
+with the mode, account type, masked login, server and balance, in PT-PT.
 
-The first start on a real account, or one after a long absence, waits 10 seconds so a human
+The first live start on an account, or one after a long absence, waits 10 seconds so a human
 can still abort. The acknowledgment is per account (login + server) in the account's state
 folder; unattended restarts of an acknowledged account never wait.
 """
@@ -22,37 +22,8 @@ from .persistence import atomic_write_json, mask
 log = logging.getLogger("mt5_bot")
 
 ACK_FILE = "account_ack.json"
-
-REAL_MONEY_HELP = (
-    "Este terminal tem uma conta REAL iniciada, e a configuração não confirma o uso de dinheiro real. Defina "
-    "\"real_money_confirmed\": true em config.json, ou arranque uma vez com:\n"
-    "    python mt5_bot.py --confirm-real-money\n"
-    "Leia primeiro a secção de riscos do README: podem existir perdas e não há lucro garantido."
-)
-
-REAL_EXPECTED = (
-    "O modo pedido é REAL, mas o terminal tem uma conta DEMO iniciada. Nada foi negociado.\n"
-    "Para a conta real: no MT5 abra Ficheiro > Iniciar sessão na conta de negociação, entre na conta real e corra "
-    "start_bot.bat.\n"
-    "Para testar em demo: corra start_bot_demo.bat, ou python mt5_bot.py --account demo."
-)
-
-DEMO_EXPECTED = (
-    "O modo pedido é DEMO, mas o terminal tem uma conta REAL iniciada. Por segurança nada foi negociado.\n"
-    "Para testar em demo: no MT5 abra Ficheiro > Iniciar sessão na conta de negociação e entre numa conta demo.\n"
-    "Para usar a conta real: corra start_bot.bat."
-)
-
-
-def account_policy_problem(mode: str, is_real: bool, confirmed: bool) -> Optional[str]:
-    """Reason the logged-in account may not be used, or None."""
-    if mode == "demo" and is_real:
-        return DEMO_EXPECTED
-    if mode == "real" and not is_real:
-        return REAL_EXPECTED
-    if is_real and not confirmed:
-        return REAL_MONEY_HELP
-    return None
+MODE_LABELS = {"dry_run": "ENSAIO (dry_run): nenhuma ordem é enviada", "demo": "DEMO: ordens só numa conta demo",
+               "live": "LIVE: ordens com dinheiro real"}
 
 
 def needs_countdown(state_dir: Path, now: float, max_age_days: float) -> bool:
@@ -89,8 +60,10 @@ def banner_data(acc: Any, is_real: bool, mode: str, hedging: bool, lim: Any, dry
     def of(pct: float) -> float:
         return round(equity * pct / 100.0, 2)
 
+    balance = float(getattr(acc, "balance", equity) or 0.0)
     return {"account": mask(acc.login), "server": str(acc.server), "type": "REAL" if is_real else "DEMO",
-            "account_mode": mode, "equity": round(equity, 2), "currency": currency,
+            "account_mode": mode, "mode": mode, "balance": round(balance, 2), "equity": round(equity, 2),
+            "currency": currency,
             "leverage": getattr(acc, "leverage", None), "margin_mode": "hedging" if hedging else "netting",
             "profile": lim.profile, "dry_run": dry_run,
             "limits": {"risk_per_trade": of(lim.t3_risk_pct), "min_viable_cap": of(lim.min_viable_cap_pct),
@@ -103,8 +76,10 @@ def banner_lines(data: dict[str, Any]) -> list[str]:
     cur, lim = data["currency"], data["limits"]
     lines = [
         "=" * 72,
-        f"  CONTA {data['type']}  {data['account']} em {data['server']} (modo pedido: {data['account_mode']})",
-        f"  capital {money(data['equity'], cur)}, alavancagem 1:{data['leverage'] or '?'}, conta {data['margin_mode']}",
+        f"  MODO {MODE_LABELS.get(data['mode'], data['mode'])}",
+        f"  CONTA {data['type']}  {data['account']} em {data['server']}",
+        f"  saldo {money(data['balance'], cur)}, capital {money(data['equity'], cur)}, "
+        f"alavancagem 1:{data['leverage'] or '?'}, conta {data['margin_mode']}",
         f"  perfil de risco {data['profile']}",
         f"  limites em dinheiro: por trade até {money(lim['risk_per_trade'], cur)}, lote mínimo até "
         f"{money(lim['min_viable_cap'], cur)}, risco aberto {money(lim['open_risk'], cur)}",
@@ -113,7 +88,7 @@ def banner_lines(data: dict[str, Any]) -> list[str]:
     ]
     if data["dry_run"]:
         lines.append("  ENSAIO: nenhuma ordem será enviada")
-    if data["type"] == "REAL":
+    if data["type"] == "REAL" and not data["dry_run"]:
         lines.append("  DINHEIRO REAL EM RISCO. Pode perder. Nenhum lucro é garantido.")
     lines.append("=" * 72)
     return lines

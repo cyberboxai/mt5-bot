@@ -137,3 +137,4 @@ class BrokerReply:
     price: float = 0.0
     comment: str = ""
     error: str = ""
+    sent: bool = True      # False: refused locally (disarmed or failed order_check); never reached the server

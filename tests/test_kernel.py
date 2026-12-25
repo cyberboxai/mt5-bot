@@ -232,11 +232,22 @@ def test_uncertain_answers_never_raise_out_of_the_adapter() -> None:
     def boom(request: Any) -> Any:
         raise OSError("terminal died")
 
-    api = SimpleNamespace(order_send=boom, last_error=lambda: (-1, "x"))
+    def passed(request: Any) -> Any:
+        return SimpleNamespace(retcode=0, comment="Done", margin=1.0, margin_free=100.0, margin_level=500.0)
+
+    def armed(api: Any) -> Mt5Adapter:
+        adapter = Mt5Adapter(api)
+        adapter.arm_sending("test")      # the mode gate's job in the bot
+        return adapter
+
+    api = SimpleNamespace(order_send=boom, order_check=passed, last_error=lambda: (-1, "x"))
+    reply = armed(api).send(OrderRequest("open", "EURUSD", "BUY", 0.1))
+    assert reply.retcode is None and "terminal died" in reply.error and reply.sent
+    silent = SimpleNamespace(order_send=lambda r: None, order_check=passed, last_error=lambda: (-10004, "No IPC"))
+    assert armed(silent).send(OrderRequest("open", "EURUSD", "BUY", 0.1)).retcode is None
+    # Disarmed (dry_run, or before the mode gate): neither order_check nor order_send is reached.
     reply = Mt5Adapter(api).send(OrderRequest("open", "EURUSD", "BUY", 0.1))
-    assert reply.retcode is None and "terminal died" in reply.error
-    silent = SimpleNamespace(order_send=lambda r: None, last_error=lambda: (-10004, "No IPC connection"))
-    assert Mt5Adapter(silent).send(OrderRequest("open", "EURUSD", "BUY", 0.1)).retcode is None
+    assert reply.retcode == 10027 and not reply.sent
 
 
 def test_none_from_history_is_empty_only_when_the_terminal_says_success() -> None:

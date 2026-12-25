@@ -126,5 +126,5 @@ Na 4.0, cada código tem uma classe (`mt5bot/core/orders.py`): sucesso, transit�
 | 0 | Saída normal (Ctrl+C, kill switch com posições fechadas, contagem cancelada). |
 | 1 | Erro inesperado. O supervisor reinicia. |
 | 2 | Falha no arranque (configuração, ligação, Algo Trading, símbolo). O supervisor reinicia com espera. |
-| 3 | Paragem de segurança (conta real sem confirmação, `account_mode` errado, troca de conta). O supervisor **não** reinicia. |
+| 3 | Paragem de segurança (uma condição de `mode` falhou: conta real em `demo`, `live` sem `TRADING_LIVE_CONFIRM` exacto, outra conta, conta demo, saldo abaixo de `min_balance_usd`; ou troca de conta). O registo lista todas as razões. O supervisor **não** reinicia. |
 | 4 | (supervisor) Disjuntor de reinícios. |

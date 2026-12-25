@@ -32,7 +32,8 @@ import numpy as np
 from . import __version__, flow, funnel as funnel_mod, governance, limits
 from . import regime as regime_mod
 from .indicators import SeriesBuffer
-from .adapters.mt5 import Mt5Adapter, load_terminal_api
+from .broker.base import AccountSnapshot
+from .broker.mt5 import PATH_ENV, CredentialsError, Mt5Broker, credentials_from_env, load_terminal_api
 from .backup import BackupSchedule
 from .bot_gates import GatesMixin
 from .bot_orders import (EntryOutcome, OrdersMixin, MARKET_CLOSED_BACKOFF_SECONDS, ORDER_COMMENT, QUARANTINE_AFTER,  # noqa: F401
@@ -42,7 +43,10 @@ from .allocation import AllocationInputs, allocate
 from .arms import ArmEngine, ArmSignal, EntryIntent
 from . import feasibility as fz
 from . import features as feature_lib
-from .account_mode import REAL_MONEY_HELP, account_policy_problem, banner_data, banner_lines  # noqa: F401
+from .account_mode import banner_data, banner_lines
+from .advisor.redact import REDACTOR
+from .audit import AuditTrail
+from .modes import MIN_BALANCE_CURRENCY, ModeDecision, evaluate_mode, refusal_text
 from .bot_feasibility import ChildOrder, FeasibilityMixin
 from .capital import CapitalState, SizingDecision, SizingInputs, affordability, anti_martingale_cap, \
     anti_martingale_money, size_risk
@@ -74,7 +78,7 @@ from .reports import trade_stats, write_health, write_report
 from .research import ResearchScheduler, cost_model
 from .research import sprint_key
 from .risk import (EntryContext, EquityGuard, NewsCalendar, OpenRisk, RiskManager, SymbolSpec,
-                   plan_trade)
+                   plan_trade, trading_day)
 from .tca import TcaStore
 from .terminal import FreezeWatchdog, discover_terminal_paths, kill_terminal, terminal_exe_from_info
 from .tiers import exploration_room, server_week_start
@@ -104,7 +108,7 @@ class StartupError(RuntimeError):
 
 
 class AccountPolicyError(RuntimeError):
-    """The logged-in account is not allowed by the account policy (exit code 3)."""
+    """The mode gate refused the logged-in account (exit code 3). Nothing was sent."""
 
 
 def select_filling_mode(filling_flags: int, api: Any = None) -> int:
@@ -145,7 +149,6 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         monotonic: Callable[[], float] = time.monotonic,
         utc_now: Callable[[], float] = time.time,
         config_path: str = "config.json",
-        confirm_real_money: bool = False,
         signal_source: Any = None,
         notifier: Optional[Notifier] = None,
         spawn: Optional[Callable[..., Any]] = None,
@@ -168,8 +171,18 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
                     raise StartupError("MetaTrader5 package is not installed. "
                                        "Run: pip install -r requirements.txt") from exc
             live = api is not None and getattr(api, "__name__", "") == "MetaTrader5"
-            adapter = Mt5Adapter(api, cfg.ops.symbol_info_ttl_seconds if live else 0.0)
-            broker, market = adapter, market or adapter
+            # Sending starts DISARMED; ``startup`` arms it only after the mode gate passed.
+            self.gateway: Optional[Mt5Broker] = Mt5Broker(
+                api, cfg.magic, cfg.deviation_points, env=os.environ if env is None else env,
+                path=cfg.mt5_path, timeout_ms=cfg.mt5_init_timeout_ms,
+                info_ttl=cfg.ops.symbol_info_ttl_seconds if live else 0.0,
+                sleep=lambda seconds: self._wait(seconds),
+                # One try per call: the bot's own reconnect loop (10 s doubling to 120 s) and terminal
+                # discovery already retry with backoff; nesting both would multiply the waits.
+                connect_attempts=1)
+            broker, market = self.gateway.port, market or self.gateway.port
+        else:
+            self.gateway = None
         self.base_cfg = cfg          # the file config plus command-line overrides
         self.cfg = cfg               # the effective config: base plus the Flow Doctor's bounded knobs
         self.broker: Any = broker
@@ -201,7 +214,10 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         self._monotonic = monotonic
         self._utc_now = utc_now
         self.config_path = config_path
-        self.confirm_real_money = confirm_real_money
+        self.mode_decision: Optional[ModeDecision] = None
+        self.audit: Optional[AuditTrail] = None
+        REDACTOR.refresh(self._env)   # secrets of an injected environment are redacted too
+        self._last_balance: Optional[float] = None
         self._signal_source = signal_source   # test seam: an external proposer on the primary timeframe
         self.notifier = notifier or Notifier(cfg.telegram_enabled, self._env)
         self.alerts = AlertEngine(self.notifier.send, utc_now)
@@ -316,31 +332,21 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         return self.broker.last_error()
 
     def _credentials(self) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {}
-        login = self._env.get("MT5_LOGIN", "").strip()
-        password = self._env.get("MT5_PASSWORD", "")
-        server = self._env.get("MT5_SERVER", "").strip()
-        provided = [bool(login), bool(password), bool(server)]
-        if any(provided) and not all(provided):
-            raise StartupError(
-                "Set all three of MT5_LOGIN, MT5_PASSWORD and MT5_SERVER, or none of them "
-                "(to use the account already logged in on the terminal)."
-            )
-        if all(provided):
-            try:
-                kwargs["login"] = int(login)
-            except ValueError as exc:
-                raise StartupError("MT5_LOGIN must be the numeric account number") from exc
-            kwargs["password"] = password
-            kwargs["server"] = server
-        return kwargs
+        """MT5_LOGIN, MT5_PASSWORD and MT5_SERVER from the environment (all or none). Never logged."""
+        try:
+            return credentials_from_env(self._env)
+        except CredentialsError as exc:
+            raise StartupError(str(exc)) from None
 
     def _initialize(self) -> bool:
         """Attach to the running terminal, or launch it from the configured/discovered path."""
         creds = self._credentials()
         attempts: list[Optional[str]] = []
+        env_path = self._env.get(PATH_ENV, "").strip()
         if self._init_path:
             attempts.append(self._init_path)
+        elif env_path:
+            attempts.append(env_path)
         elif self.cfg.mt5_path:
             attempts.append(self.cfg.mt5_path)
         else:
@@ -351,8 +357,9 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
             if path:
                 kwargs["path"] = path
             kwargs["timeout"] = self.cfg.mt5_init_timeout_ms
-            log.info("Connecting to MT5 terminal (path=%s, credentials from environment=%s)",
-                     path or "already running", "yes" if "login" in creds else "no")
+            log.info("Connecting to MT5 terminal (path=%s, account=%s, credentials from environment=%s)",
+                     path or "already running", mask(creds["login"]) if "login" in creds else "terminal's",
+                     "yes" if "login" in creds else "no")
             if self.broker.connect(**kwargs):
                 if path:
                     self._init_path = path
@@ -389,14 +396,16 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         if not acc.trade_expert:
             raise StartupError("Automated (expert) trading is disabled for this account by the broker.")
         self.is_real = not self._is_demo(acc)
-        problem = account_policy_problem(self.cfg.account_mode, self.is_real, self.real_money_confirmed)
-        if problem:
-            raise AccountPolicyError(problem)
+        self._apply_mode_gate(acc)
         self._login = acc.login
         self.hedging = getattr(acc, "margin_mode", br.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING) \
             == br.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING
 
         self.state_dir = account_state_dir(self.cfg.state_root, acc.server, acc.login)
+        self.audit = AuditTrail(self.state_dir, self.cfg.mode, clock=self._utc_now)
+        self._audit("startup", mode=self.cfg.mode, account_type="REAL" if self.is_real else "DEMO",
+                    account=mask(acc.login), server=str(acc.server), balance=float(getattr(acc, "balance", 0.0)),
+                    may_send=bool(self.mode_decision and self.mode_decision.may_send))
         self.shared = SharedMarket(self.cfg.state_root)
         self._migrate_if_needed()
         self.registry = Registry(db_path(self.state_dir), clock=self._utc_now)
@@ -637,6 +646,13 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
             return self._margin_freeze
         if self.guard is not None and self.guard.halted_reason:
             return self.guard.halted_reason
+        if self.guard is not None and self.risk is not None:
+            count = self.guard.trade_limit_reason(self.risk.limits.max_trades_per_day)
+            if count:
+                return count
+        floor = self.cfg.min_balance_usd
+        if floor is not None and self._last_balance is not None and self._last_balance < floor:
+            return f"balance {self._last_balance:.2f} is below min_balance_usd {floor:.2f}"
         if self._pause_path is not None and self._pause_path.exists():
             return "new entries paused from the panel (PAUSE_ENTRIES marker in the state folder)"
         if self._guardian_freeze:
@@ -648,12 +664,24 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
             return "profit floor reached: new entries stopped for today (soft breaker; --rebase-floor to override)"
         return None
 
-    @property
-    def real_money_confirmed(self) -> bool:
-        return bool(self.confirm_real_money or self.cfg.real_money_confirmed)
+    def _apply_mode_gate(self, acc: Any) -> None:
+        """The mode gate (modes.py). Refuses to start on any failure; arms sending only when it may send."""
+        REDACTOR.add_account_number(getattr(acc, "login", None))
+        REDACTOR.add_account_number(self._env.get("MT5_LOGIN"))
+        decision = evaluate_mode(self.cfg.mode, AccountSnapshot.from_raw(acc), self._env, self.cfg.expected_login,
+                                 self.cfg.min_balance_usd)
+        self.mode_decision = decision
+        if not decision.allowed:
+            raise AccountPolicyError(refusal_text(decision))
+        if not decision.may_send:
+            log.warning("MODE dry_run: the full pipeline runs; order_send is never called")
+            return
+        arm = getattr(self.broker, "arm_sending", None)
+        if arm is not None:
+            arm(f"mode {decision.mode}, account {mask(acc.login)}")
 
     def banner(self, acc: Any) -> None:
-        self.banner_info = banner_data(acc, self.is_real, self.cfg.account_mode, self.hedging, self.risk.limits,
+        self.banner_info = banner_data(acc, self.is_real, self.cfg.mode, self.hedging, self.risk.limits,
                                        self.cfg.dry_run)
         level = logging.WARNING if self.is_real else logging.INFO
         for line in banner_lines(self.banner_info):
@@ -701,7 +729,13 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         except Exception:  # noqa: BLE001 - best effort during exit
             log.debug("broker disconnect raised", exc_info=True)
 
+    def _audit(self, kind: str, **fields: Any) -> None:
+        if self.audit is not None:
+            self.audit.event(kind, **fields)
+
     def close(self) -> None:
+        if self.audit is not None:
+            self.audit.close()
         try:
             self.funnel.flush()
         except Exception:  # noqa: BLE001 - best effort during exit
@@ -825,8 +859,14 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
             return None
         if float(acc.equity) <= 0:
             self.notifier.send(f"Capital {float(acc.equity):.2f}: sem novas entradas até ser positivo.", key="no-equity")
+        # The floor is in USD: only a USD account's balance is compared with it (live requires USD).
+        usd = str(getattr(acc, "currency", "") or "").upper() == MIN_BALANCE_CURRENCY
+        self._last_balance = float(getattr(acc, "balance", acc.equity) or 0.0) if usd else None
         problem = self._runtime_account_problem(acc)
         if problem:
+            disarm = getattr(self.broker, "disarm_sending", None)
+            if disarm is not None:
+                disarm()          # the mode gate approved another account: nothing more may be sent
             log.critical(problem)
             self.notifier.send(problem)
             return EXIT_SAFETY_STOP
@@ -842,14 +882,14 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         if near_limit or self._monotonic() >= self._next_cash_flow:
             self._next_cash_flow = self._monotonic() + CASH_FLOW_SECONDS
             self._check_cash_flow()
-        events = self.guard.update(server_datetime(server_now).date().isoformat(), acc.equity,
-                                   self.risk.max_daily_loss_pct, self.risk.max_drawdown_pct)
+        events = self.guard.update(self.trading_day(), acc.equity, self.risk.max_daily_loss_pct,
+                                   self.risk.max_drawdown_pct)
         self._handle_guard_events(events, acc, server_now)
         self._update_capital(acc)
         self._maybe_reload_config()
         self._timed("housekeeping", self._housekeeping, acc, server_now)
         self._maybe_heartbeat(acc)
-        if self.guard.halted_reason:
+        if self.guard.state.dd_halted:
             self._keep_flat_while_halted()
         self._weekend_flatten(acc, server_now)
 
@@ -1008,15 +1048,19 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
             self.notifier.send(text)
             self.close_all_positions("drawdown circuit breaker")
         if "daily_limit" in events:
-            text = (f"Daily loss limit hit: equity {acc.equity:.2f} vs start {self.guard.state.start_equity:.2f} "
-                    f"(-{self.guard.daily_loss_pct(acc.equity):.2f}% >= {self.risk.max_daily_loss_pct:.2f}%). "
-                    "Closing bot positions and halting until the next server day.")
+            text = (f"KILL SWITCH: daily loss limit hit: equity {acc.equity:.2f} vs start "
+                    f"{self.guard.state.start_equity:.2f} (-{self.guard.daily_loss_pct(acc.equity):.2f}% >= "
+                    f"{self.risk.max_daily_loss_pct:.2f}%). New entries blocked until trading day "
+                    f"{self.guard.state.day} ends; open positions are NOT closed and keep their SL/TP.")
             log.critical(text)
             self.notifier.send(text)
-            self.close_all_positions("daily loss limit")
+
+    def trading_day(self) -> str:
+        """The kill-switch day: UTC plus risk_limits.trading_day_utc_offset_hours."""
+        return trading_day(self._utc_now(), self.cfg.risk_limits.trading_day_utc_offset_hours)
 
     def _keep_flat_while_halted(self) -> None:
-        # A close may have failed (disconnect, market closed); retry until flat.
+        # Drawdown breaker only: a close may have failed (disconnect, market closed); retry until flat.
         if self.cfg.dry_run:
             return
         try:
@@ -1468,7 +1512,7 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
             "shared_assets": self.shared.summary() if self.shared is not None else {},
             "slo": self.slo.snapshot(self.cfg.slo.first_trade_hours),
             "risk_view": self.risk_view,
-            "account_mode": self.cfg.account_mode,
+            "account_mode": self.cfg.mode,
             "started_utc": self._started_utc,
             "feasibility": {k: v for k, v in self.feasibility.items() if k != "rows"},
             "mode": self._mode_chip(),
@@ -1945,6 +1989,8 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         """Size the proposal, run the team review (if the team is up) and the hard risk gate."""
         tf = intent.timeframe
         decision_id = f"{symbol}:{tf}:{intent.bar_time}"
+        self._audit("signal", symbol=symbol, timeframe=tf, side=intent.signal.side, strategy=intent.strategy,
+                    arm_id=intent.arm_id, tier=intent.tier, atr=intent.signal.atr, bar_time=intent.bar_time)
         self._ledger("decision.proposed", decision_id,
                      {"symbol": symbol, "timeframe": tf, "side": intent.signal.side, "strategy": intent.strategy,
                       "arm_id": intent.arm_id, "tier": intent.tier, "exploration": intent.exploration,
@@ -2001,6 +2047,9 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
                 stage = funnel_mod.REASONS.get(code, ("team",))[0]
             self._record(stage, "block", code, symbol, tf, arm_id=intent.arm_id, bar_time=intent.bar_time,
                          values={"detail": reason[:200], "mode": result.mode})
+            log.info("%s: no trade: %s", symbol, reason)
+            self._audit("skip", symbol=symbol, timeframe=tf, side=intent.signal.side, code=code, reason=reason,
+                        tier=intent.tier, stage="team")
 
     def _open_group_count(self) -> int:
         try:
@@ -2101,6 +2150,8 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
             code = code or funnel_mod.risk_reason_code(reason)
             if not preview:
                 log.log(level, "%s: %s", symbol, reason)
+                self._audit("skip", symbol=symbol, timeframe=tf, side=intent.signal.side, code=code, reason=reason,
+                            tier=intent.tier)
                 stage = funnel_mod.REASONS.get(code, ("risk",))[0]
                 self._record(stage, "block", code, symbol, tf, arm_id=intent.arm_id, bar_time=intent.bar_time,
                              values={"detail": reason[:200], "tier": intent.tier})
@@ -2152,7 +2203,8 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
         def plan_for(r: float) -> Any:
             return plan_trade(sig.side, sig.atr, sig.sl_mult or 2.0, sig.tp_mult or 3.0, price, spread_points, spec,
                               equity, r, self.commission.get(symbol, 0.0), self.cfg.deviation_points + gap_points,
-                              self._loss_per_lot_fn(symbol), min_lot_cap_pct=exception_cap, max_volume=volume_cap)
+                              self._loss_per_lot_fn(symbol), min_lot_cap_pct=exception_cap, max_volume=volume_cap,
+                              max_risk_money=self.risk.limits.max_loss_money)
 
         base = plan_for(risk_pct)
         result = base if multiplier >= 1.0 else plan_for(risk_pct * multiplier)
@@ -2222,6 +2274,10 @@ class Bot(OversightMixin, GatesMixin, FeasibilityMixin, OrdersMixin):
                         code=code)
         if preview:
             return EntryOutcome(True, "ok", volume=plan.volume, base_volume=base_volume, risk_pct=plan.risk_pct)
+        self._audit("sizing", symbol=symbol, timeframe=tf, side=plan.side, lots=plan.volume, price=plan.price,
+                    sl=plan.sl, tp=plan.tp, risk_money=round(plan.planned_risk, 4), risk_pct=round(plan.risk_pct, 6),
+                    loss_per_lot=round(plan.loss_per_lot, 4), equity=equity, min_lot_exception=plan.exception,
+                    volume_min=spec.volume_min, volume_step=spec.volume_step, volume_max=spec.volume_max)
         filling = select_filling(info.filling_mode)
         parts = [plan.volume]
         if plan.volume > capacity.child_lots:

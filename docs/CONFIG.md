@@ -19,11 +19,23 @@ perfil mais agressivo ou mudar as chaves marcadas com "reinício" exige reinicia
 | `bars` | `1000` | Velas fechadas lidas por período em cada ciclo. |
 | `history_months` | `12` | Histórico pedido para a investigação semanal. |
 | `magic` | `510001` | Identificador das ordens do bot (reinício). Uma instância por `magic`. |
-| `account_mode` | `"real"` | `real`, `demo` ou `auto` (reinício). Ver `docs/CONFIG_v4_2.md`. |
-| `real_money_confirmed` | `false` | Confirmação permanente para contas reais (reinício). |
-| `mt5_path` | `null` | Caminho do `terminal64.exe` se não estiver em Program Files (reinício). |
+| `mode` | `"dry_run"` | `dry_run` (nunca envia ordens), `demo` (só conta demo) ou `live` (reinício). Ver README, secção 8. |
+| `expected_login` | `null` | Número da conta real autorizada. Obrigatório em `live` (reinício). |
+| `min_balance_usd` | `null` (modelo: `30.0`) | Saldo mínimo para abrir posições. Obrigatório em `live`; se definido, bloqueia novas entradas abaixo dele em qualquer modo (reinício). |
+| `mt5_path` | `null` | Caminho do `terminal64.exe` se não estiver em Program Files. A variável `MT5_PATH` tem prioridade (reinício). |
 
 ## 2. Risco
+
+### 2.0 `risk_limits` (contas pequenas, reinício)
+
+| Chave | Omissão | Descrição |
+|---|---|---|
+| `risk_pct_per_trade` | `1.0` | Risco máximo por trade, em % do capital (0,01 a 2). Só aperta o perfil. |
+| `max_loss_usd_per_trade` | `null` | Tecto em dinheiro por trade. |
+| `max_trades_per_day` | `null` | Entradas por dia (1 a 50). Obrigatório em `live`. Persiste entre reinícios. |
+| `max_daily_loss_pct` | `null` | Kill switch diário, realizado mais flutuante (0,1 a 5). Bloqueia entradas até ao dia seguinte; não fecha posições. Obrigatório em `live`. |
+| `max_open_positions` | `null` | Posições abertas do bot (1 a 5). |
+| `trading_day_utc_offset_hours` | `1` | Início do dia em UTC+N, desvio fixo (-12 a 14). |
 
 | Chave | Omissão | Descrição |
 |---|---|---|
@@ -141,7 +153,6 @@ políticas e também só apertam.
 
 | Chave | Omissão | Descrição |
 |---|---|---|
-| `dry_run` | `false` | Tudo menos enviar ordens. |
 | `poll_seconds` / `closed_market_poll_seconds` | 5 / 60 | Ritmo do ciclo. |
 | `stale_tick_minutes` | `5` | Sem ticks há mais do que isto: mercado considerado parado. |
 | `terminal_restart_enabled` / `terminal_freeze_minutes` | `true` / 10 | Reinício de um terminal congelado (só com todas as posições protegidas). |

@@ -13,8 +13,9 @@ bot_state.json
 bot_state.json.tmp
 KILL
 
-# Local secrets, never commit
+# Local secrets and the real config, never commit (templates: .env.example, config.example.json)
 .env
+config.json
 
 # v2 runtime files: per-account state, reports, health, supervisor/optimizer logs
 state/
