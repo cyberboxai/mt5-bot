@@ -7,9 +7,11 @@ key. ``Config`` ignores keys that start with "_". Loading never touches the file
 ``write_migrated`` writes ``config.migrated.json`` next to it, and ``apply_migrated`` (used
 when the bot starts) replaces config.json only after saving a dated backup of it.
 
-v4.2 maps ``account_mode``. The old default ``any`` with ``real_money_confirmed: true`` becomes
-``real``. With confirmation false it becomes ``auto`` and stays unconfirmed: a migration never
-turns on real money that the owner did not already confirm.
+v4.3 replaces ``account_mode``, ``real_money_confirmed`` and ``dry_run`` with ``mode``. A migration
+never selects ``live``: an old file becomes ``demo`` only when it was restricted to demo accounts,
+and ``dry_run`` otherwise. Live trading needs the owner to write ``mode: live`` together with
+``expected_login``, ``min_balance_usd`` and the ``TRADING_LIVE_CONFIRM`` environment variable.
+The old values are kept under ``_legacy_v42``.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from typing import Any, Mapping, Optional
 
 from .persistence import atomic_write_text
 
-CURRENT_VERSION = "4.2"
+CURRENT_VERSION = "4.3"
 MIGRATED_NAME = "config.migrated.json"
 ACCOUNT_MODE_MAP = {"demo_only": "demo", "real_only": "real"}
 
@@ -81,16 +83,26 @@ def migrate_config_dict(data: Mapping[str, Any]) -> tuple[dict[str, Any], list[s
     return out, notices
 
 
+OLD_MODE_KEYS = ("account_mode", "real_money_confirmed", "dry_run")
+
+
 def _migrate_account_mode(out: dict[str, Any], notices: list[str]) -> None:
-    mode = out.get("account_mode")
-    if mode in ACCOUNT_MODE_MAP:
-        out["account_mode"] = ACCOUNT_MODE_MAP[mode]
-        notices.append(f"account_mode {mode!r} -> {out['account_mode']!r}")
-    elif mode == "any":
-        confirmed = out.get("real_money_confirmed") is True
-        out["account_mode"] = "real" if confirmed else "auto"
-        notices.append(f"account_mode 'any' -> {out['account_mode']!r}"
-                       + ("" if confirmed else ": real money stays unconfirmed, as it was"))
+    """Old account policy keys -> ``mode``. Never escalates: live is never produced here."""
+    old = {k: out.pop(k) for k in OLD_MODE_KEYS if k in out}
+    if not old:
+        return
+    legacy = dict(out.get("_legacy_v42") or {})
+    legacy.update(old)
+    out["_legacy_v42"] = legacy
+    if "mode" in out:
+        notices.append(f"{', '.join(old)} no longer exist; 'mode' ({out['mode']!r}) decides. Old values kept under "
+                       "'_legacy_v42'")
+        return
+    account = ACCOUNT_MODE_MAP.get(old.get("account_mode"), old.get("account_mode"))
+    out["mode"] = "demo" if account == "demo" and old.get("dry_run") is not True else "dry_run"
+    notices.append(f"{', '.join(f'{k}={v!r}' for k, v in old.items())} -> mode {out['mode']!r}. Orders to a REAL "
+                   "account now need mode 'live', expected_login, min_balance_usd and the environment variable "
+                   "TRADING_LIVE_CONFIRM; old values kept under '_legacy_v42'")
 
 
 def _migrate_universe(out: dict[str, Any], notices: list[str]) -> None:

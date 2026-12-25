@@ -8,7 +8,7 @@ if not exist ".venv\Scripts\activate.bat" (
 )
 call ".venv\Scripts\activate.bat"
 echo A arrancar em modo DEMO. Uma conta real e recusada.
-python mt5_bot.py --account demo %*
+python mt5_bot.py --mode demo %*
 set "BOT_EXIT=%errorlevel%"
 if not "%BOT_EXIT%"=="0" (
     echo.

@@ -22,7 +22,7 @@ from .adapters.shadow import ShadowBroker
 from .advisor.redact import REDACTOR, RedactingFormatter
 from .backtest import compute_metrics, simulate
 from .bot import (EXIT_ERROR, EXIT_OK, EXIT_SAFETY_STOP, EXIT_STARTUP, AccountPolicyError, Bot, StartupError, mask)
-from .config import Config, apply_overrides
+from .config import Config, apply_overrides, resolve_config_path
 from .db import DB_NAME, LEGACY_REGISTRY, db_path
 from .eventlog import EventLog
 from .observability import JsonFormatter
@@ -105,14 +105,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MetaTrader 5 trading bot v4.2: one integrated system (arms with "
                                                  "evidence tiers, specialist team, optional Claude advisor).")
     parser.add_argument("--config", default="config.json", help="path to config.json (default: %(default)s)")
-    parser.add_argument("--dry-run", action="store_true", help="run everything but never send orders")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="force mode dry_run: run everything but never send orders")
+    parser.add_argument("--mode", choices=("dry_run", "demo"), default=None,
+                        help="override the config mode with dry_run or demo. live can only be set in the config "
+                             "file, together with expected_login, min_balance_usd and TRADING_LIVE_CONFIRM")
     parser.add_argument("--shadow", action="store_true",
                         help="the whole kernel on live quotes with simulated fills: nothing reaches the broker")
-    parser.add_argument("--confirm-real-money", action="store_true",
-                        help="one-time explicit confirmation required to trade a REAL account")
+    parser.add_argument("--confirm-real-money", action="store_true", help=argparse.SUPPRESS)  # removed in v4.3
     parser.add_argument("--no-countdown", action="store_true", help="skip the 10 s real-money countdown")
     parser.add_argument("--account", choices=("real", "demo", "auto"), default=None,
-                        help="which account may be used; overrides account_mode in the config")
+                        help=argparse.SUPPRESS)  # v4.2 alias: "demo" means --mode demo; others are refused
     parser.add_argument("--bootstrap-days", type=float, default=None, help=argparse.SUPPRESS)  # deprecated
     parser.add_argument("--no-claude", action="store_true",
                         help="run without the optional Claude advisor (the bot is complete without it)")
@@ -364,7 +367,7 @@ def cmd_risk_report(cfg: Config, args: argparse.Namespace) -> int:
     from .profiles import effective_limits
     from .riskreport import DEFAULT_MIX, estimate_inputs, format_report_pt, run_report
 
-    is_real, trades_per_day, mix = cfg.account_mode == "real", 3.0, dict(DEFAULT_MIX)
+    is_real, trades_per_day, mix = cfg.mode == "live", 3.0, dict(DEFAULT_MIX)
     try:
         registry = _registry(cfg, args)
         try:
@@ -675,7 +678,7 @@ def cmd_preflight(cfg: Config, args: argparse.Namespace) -> int:
     from .preflight import run_preflight
 
     try:
-        bot = Bot(cfg, config_path=args.config, confirm_real_money=args.confirm_real_money, no_claude=True, team=False)
+        bot = Bot(cfg, config_path=args.config, no_claude=True, team=False)
     except (StartupError, ValueError) as exc:
         print(f"Não foi possível preparar a verificação: {exc}")
         return EXIT_STARTUP
@@ -694,7 +697,7 @@ def cmd_recommend(cfg: Config, args: argparse.Namespace) -> int:
     from .preflight import run_preflight
     from .recommend import recommendation, write_recommended
 
-    bot = Bot(cfg, config_path=args.config, confirm_real_money=args.confirm_real_money, no_claude=True, team=False)
+    bot = Bot(cfg, config_path=args.config, no_claude=True, team=False)
     try:
         code, text = run_preflight(bot)
         print(text)
@@ -771,7 +774,8 @@ def _connected(live: Mt5Adapter, cfg: Config) -> Mt5Adapter:
 def run_bot(cfg: Config, args: argparse.Namespace, overrides: dict[str, Any], notices: list[str],
             migrated: dict) -> int:
     setup_logging(cfg.log_file, cfg.ops.json_logs)
-    log.info("mt5_bot %s starting%s", __version__, " in DRY RUN mode" if cfg.dry_run else "")
+    log.info("mt5_bot %s starting in mode %s%s", __version__, cfg.mode,
+             " (order_send is never called)" if cfg.dry_run else "")
     if notices:
         from .config_migration import apply_migrated
 
@@ -789,7 +793,7 @@ def run_bot(cfg: Config, args: argparse.Namespace, overrides: dict[str, Any], no
             wiring = {"market": ShadowBroker(live, _connected(live, cfg))}
             wiring["broker"] = wiring["market"]
             log.warning("SHADOW MODE: live quotes, simulated fills. Nothing reaches the broker.")
-        bot = Bot(cfg, config_path=args.config, confirm_real_money=args.confirm_real_money, cli_overrides=overrides,
+        bot = Bot(cfg, config_path=args.config, cli_overrides=overrides,
                   no_claude=args.no_claude, **wiring)
     except (StartupError, ValueError) as exc:
         log.error("Startup failed: %s", exc)
@@ -806,8 +810,8 @@ def run_bot(cfg: Config, args: argparse.Namespace, overrides: dict[str, Any], no
             log.error("Startup failed: %s", exc)
             return EXIT_STARTUP
         now = time.time()
-        wait = bot.is_real and not args.no_countdown and needs_countdown(bot.state_dir, now,
-                                                                         cfg.startup.ack_max_age_days)
+        live = bot.mode_decision is not None and bot.mode_decision.may_send and bot.is_real
+        wait = live and not args.no_countdown and needs_countdown(bot.state_dir, now, cfg.startup.ack_max_age_days)
         if wait and not countdown(bot):
             log.info("Countdown aborted; no trading happened.")
             return EXIT_OK
@@ -827,6 +831,7 @@ def run_bot(cfg: Config, args: argparse.Namespace, overrides: dict[str, Any], no
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     try:
+        args.config = str(resolve_config_path(args.config, allow_example=args.simulate))
         cfg, notices, migrated = Config.load_with_notices(args.config)
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
@@ -836,8 +841,18 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         return set_key_interactive()
     overrides: dict[str, Any] = {}
-    if args.dry_run:
-        overrides["dry_run"] = True
+    if args.confirm_real_money:
+        print("--confirm-real-money no longer exists: live trading needs mode \"live\" in the config file, "
+              "expected_login, min_balance_usd and the environment variable TRADING_LIVE_CONFIRM.", file=sys.stderr)
+    if args.account is not None and args.account != "demo":
+        # Ignored, never refused: an autostart task registered with the old flag must not restart-loop.
+        # It cannot escalate anything: the mode comes from the config file and live has its own gate.
+        print(f"--account {args.account} is ignored: the \"mode\" key in the config file decides (dry_run, demo "
+              "or live); live also needs expected_login, min_balance_usd and TRADING_LIVE_CONFIRM.", file=sys.stderr)
+    if args.account == "demo" or args.mode == "demo":
+        overrides["mode"] = "demo"
+    if args.dry_run or args.mode == "dry_run":
+        overrides["mode"] = "dry_run"   # always wins: the safest choice
     if args.bootstrap_days is not None:
         notices.append("--bootstrap-days belonged to the v3.0 champion promotion and is ignored: evidence tiers "
                        "decide when an arm trades")
@@ -847,8 +862,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         overrides["team.team_mode"] = args.team_mode
     if args.risk_profile is not None:
         overrides["risk_profile"] = args.risk_profile
-    if args.account is not None:
-        overrides["account_mode"] = args.account
     if overrides:
         try:
             cfg = apply_overrides(cfg, overrides)

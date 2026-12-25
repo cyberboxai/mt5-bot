@@ -1,4 +1,5 @@
-"""Account mode: real by default, demo by option, wrong type exits 3, state never mixes."""
+"""Execution modes (v4.3): dry_run by default, demo by option, live behind five conditions; a wrong
+account exits 3; state never mixes between accounts."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from mt5bot import account_mode as am
 from mt5bot import bot as botmod
 from mt5bot import cli
 from mt5bot.config import Config, apply_overrides
+from mt5bot.modes import LIVE_CONFIRM_ENV, LIVE_CONFIRM_PHRASE
 from mt5bot.preflight import run_preflight
 from mt5bot.profiles import effective_limits
 from mt5bot.shared import SharedMarket
@@ -21,19 +23,29 @@ from mt5bot.shared import SharedMarket
 PROJECT = Path(__file__).resolve().parent.parent
 
 
+REAL_LOGIN = 12345678
+LIVE = {"mode": "live", "expected_login": REAL_LOGIN, "min_balance_usd": 30.0,
+        "risk_limits": {"max_daily_loss_pct": 3.0, "max_trades_per_day": 5}}
+LIVE_ENV = {LIVE_CONFIRM_ENV: LIVE_CONFIRM_PHRASE}
+
+
 def make_real(fake: FakeMT5) -> None:
     fake.account.trade_mode = fake.ACCOUNT_TRADE_MODE_REAL
     fake.account.server = "STARTRADER-Real"
-    fake.account.login = 12345678
+    fake.account.login = REAL_LOGIN
 
 
 class TestModeMatrix:
-    @pytest.mark.parametrize("mode,real,exit_3", [("real", True, False), ("real", False, True), ("demo", False, False),
-                                                  ("demo", True, True), ("auto", True, False), ("auto", False, False)])
+    @pytest.mark.parametrize("mode,real,exit_3", [("dry_run", True, False), ("dry_run", False, False),
+                                                  ("demo", False, False), ("demo", True, True),
+                                                  ("live", True, False), ("live", False, True)])
     def test_matrix(self, make_bot, fake_mt5: FakeMT5, mode: str, real: bool, exit_3: bool) -> None:
         if real:
             make_real(fake_mt5)
-        bot = make_bot(account_mode=mode, real_money_confirmed=True)
+        else:
+            fake_mt5.account.login = REAL_LOGIN
+        settings = LIVE if mode == "live" else {"mode": mode}
+        bot = make_bot(env=dict(LIVE_ENV), **settings)
         if exit_3:
             with pytest.raises(botmod.AccountPolicyError):
                 bot.startup()
@@ -41,32 +53,33 @@ class TestModeMatrix:
         else:
             bot.startup()
             assert bot.is_real is real
+            assert bot.broker.sending_armed is (mode != "dry_run")
 
-    def test_refusal_says_what_to_do_in_portuguese(self) -> None:
-        assert "start_bot_demo.bat" in am.account_policy_problem("real", False, True)
-        assert "start_bot.bat" in am.account_policy_problem("demo", True, True)
-        assert "real_money_confirmed" in am.account_policy_problem("real", True, False)
+    def test_refusal_names_every_reason(self, make_bot, fake_mt5: FakeMT5) -> None:
+        with pytest.raises(botmod.AccountPolicyError) as err:
+            make_bot(env={}, **LIVE).startup()
+        text = str(err.value)
+        assert LIVE_CONFIRM_ENV in text and "not REAL" in text and "expected_login" in text
 
     def test_trade_mode_decides_not_the_server_name(self, make_bot, fake_mt5: FakeMT5) -> None:
-        fake_mt5.account.server = "STARTRADER-Demo"     # a misleading name
         make_real(fake_mt5)
-        fake_mt5.account.server = "Broker-Demo"
-        bot = make_bot(account_mode="real", real_money_confirmed=True)
+        fake_mt5.account.server = "Broker-Demo"          # a misleading name
+        bot = make_bot(env=dict(LIVE_ENV), **LIVE)
         bot.startup()
         assert bot.is_real is True
 
-    def test_cli_override_beats_the_config(self) -> None:
-        cfg = Config.from_dict({"account_mode": "real"})
-        assert apply_overrides(cfg, {"account_mode": "demo"}).account_mode == "demo"
-        assert cli.parse_args(["--account", "demo"]).account == "demo"
-        with pytest.raises(SystemExit):
-            cli.parse_args(["--account", "other"])
+    def test_cli_can_lower_but_never_raise_the_mode(self) -> None:
+        cfg = Config.from_dict(LIVE)
+        assert apply_overrides(cfg, {"mode": "dry_run"}).mode == "dry_run"
+        assert cli.parse_args(["--mode", "demo"]).mode == "demo"
+        for bad in (["--mode", "live"], ["--account", "other"]):
+            with pytest.raises(SystemExit):
+                cli.parse_args(bad)
 
-    def test_defaults_ship_real_but_code_never_assumes_confirmation(self) -> None:
-        shipped = Config.load(PROJECT / "config.json")
-        assert shipped.account_mode == "real" and shipped.real_money_confirmed is True
-        bare = Config()
-        assert bare.account_mode == "real" and bare.real_money_confirmed is False
+    def test_defaults_never_send(self) -> None:
+        shipped = Config.load(PROJECT / "config.example.json")
+        assert shipped.mode == "dry_run"
+        assert Config().mode == "dry_run" and Config().expected_login is None
 
     def test_main_returns_3_and_never_sends(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
         fake = FakeMT5()
@@ -80,12 +93,12 @@ class TestModeMatrix:
         monkeypatch.setattr(botmod.Bot, "__init__", init)
         path = tmp_path / "config.json"
         path.write_text(json.dumps({"state_root": str(tmp_path / "s"), "log_file": str(tmp_path / "b.log"),
-                                    "health_file": str(tmp_path / "h.json"), "real_money_confirmed": True,
+                                    "health_file": str(tmp_path / "h.json"), **LIVE,
                                     "kill_switch_file": str(tmp_path / "K")}), encoding="utf-8")
-        assert cli.main(["--config", str(path)]) == 3      # default real, demo account logged in
+        assert cli.main(["--config", str(path)]) == 3      # mode live, demo account logged in
         cli.log.handlers.clear()
         assert fake.sends == []
-        assert "conta DEMO" in capsys.readouterr().out
+        assert "Trading refused in mode live" in capsys.readouterr().out
 
 
 class TestBanner:
@@ -94,16 +107,24 @@ class TestBanner:
 
     def test_content_and_masking(self) -> None:
         lim = effective_limits(Config(risk_profile="aggressive"), True)
-        data = am.banner_data(self.acc(), True, "real", True, lim)
+        data = am.banner_data(self.acc(), True, "live", True, lim)
         text = "\n".join(am.banner_lines(data))
         assert "12345678" not in text and "REAL" in text and "STARTRADER-Real" in text
         assert "65.09 USD" in text and "1:500" in text and "hedging" in text and "aggressive" in text
         assert "DINHEIRO REAL EM RISCO" in text
-        assert data["limits"]["risk_per_trade"] == 1.3 and data["limits"]["daily_loss"] == 3.25
+        # v4.3: risk_limits.risk_pct_per_trade (1.0) caps the aggressive profile's 2.0 % top tier
+        assert data["limits"]["risk_per_trade"] == 0.65 and data["limits"]["daily_loss"] == 3.25
+        raised = effective_limits(Config.from_dict({"risk_profile": "aggressive", "risk_limits": {"risk_pct_per_trade": 2.0}}), True)
+        assert am.banner_data(self.acc(), True, "live", True, raised)["limits"]["risk_per_trade"] == 1.3
 
     def test_demo_has_no_real_money_reminder(self) -> None:
         lim = effective_limits(Config(), False)
         assert "DINHEIRO REAL" not in "\n".join(am.banner_lines(am.banner_data(self.acc(), False, "demo", True, lim)))
+
+    def test_dry_run_banner_says_nothing_is_sent(self) -> None:
+        lim = effective_limits(Config(), True)
+        text = "\n".join(am.banner_lines(am.banner_data(self.acc(), True, "dry_run", True, lim, dry_run=True)))
+        assert "nenhuma ordem é enviada" in text and "DINHEIRO REAL EM RISCO" not in text
 
 
 class TestAcknowledgment:
@@ -122,41 +143,44 @@ class TestAcknowledgment:
 class TestPreflight:
     def test_reads_only_and_reports_in_portuguese(self, make_bot, fake_mt5: FakeMT5) -> None:
         fake_mt5.account.equity = fake_mt5.account.balance = 65.0
-        bot = make_bot(account_mode="auto", source=None, team=False, universe={"candidates": ["EURUSD"]})
+        bot = make_bot(mode="dry_run", source=None, team=False, universe={"candidates": ["EURUSD"]})
         code, text = run_preflight(bot)
         assert code == 0 and fake_mt5.sends == [] and fake_mt5.checks == []
         assert bot.registry is None and bot.state_dir is None     # no state was opened
         assert "Piso de viabilidade" in text and "Tecto de capacidade" in text and "EURUSD" in text
 
     def test_wrong_account_type_exits_3(self, make_bot, fake_mt5: FakeMT5) -> None:
-        bot = make_bot(account_mode="real", real_money_confirmed=True, source=None, team=False)
+        fake_mt5.account.login = REAL_LOGIN
+        bot = make_bot(env=dict(LIVE_ENV), source=None, team=False, **LIVE)
         code, text = run_preflight(bot)
-        assert code == 3 and "DEMO" in text and fake_mt5.sends == []
+        assert code == 3 and "not REAL" in text and fake_mt5.sends == []
 
     def test_permission_problems_are_named(self, make_bot, fake_mt5: FakeMT5) -> None:
         fake_mt5.account.trade_expert = False
-        bot = make_bot(account_mode="auto", source=None, team=False, universe={"candidates": ["EURUSD"]})
+        bot = make_bot(mode="dry_run", source=None, team=False, universe={"candidates": ["EURUSD"]})
         _code, text = run_preflight(bot)
         assert "não autoriza robôs" in text
 
 
 class TestLaunchers:
-    @pytest.mark.parametrize("name,mode", [("start_bot.bat", "--account real"), ("start_bot_demo.bat", "--account demo")])
-    def test_each_launcher_starts_its_mode(self, name: str, mode: str) -> None:
-        text = (PROJECT / name).read_text(encoding="utf-8")
-        assert f"python mt5_bot.py {mode}" in text
-        assert ("REAL" if "real" in mode else "DEMO") in text
+    def test_launchers_never_select_live(self) -> None:
+        main = (PROJECT / "start_bot.bat").read_text(encoding="utf-8")
+        demo = (PROJECT / "start_bot_demo.bat").read_text(encoding="utf-8")
+        assert "python mt5_bot.py %*" in main and "dry_run" in main          # the mode comes from config.json
+        assert "python mt5_bot.py --mode demo %*" in demo and "DEMO" in demo
+        for text in (main, demo):
+            assert "--account" not in text and "live" not in text.lower().replace("deliver", "")
 
     def test_preflight_and_autostart(self) -> None:
         assert "--preflight" in (PROJECT / "preflight.bat").read_text(encoding="utf-8")
-        assert '[string]$BotArgs = "--account real"' in (PROJECT / "install_autostart.ps1").read_text(encoding="utf-8")
+        assert '[string]$BotArgs = ""' in (PROJECT / "install_autostart.ps1").read_text(encoding="utf-8")
 
 
 class TestIsolation:
     def two_bots(self, make_cfg, waits: list) -> tuple[botmod.Bot, botmod.Bot, FakeMT5, FakeMT5]:
         demo, real = FakeMT5(), FakeMT5()
         make_real(real)
-        cfg = make_cfg(real_money_confirmed=True)
+        cfg = make_cfg(mode="dry_run")      # dry_run runs on both account types
         bots = []
         for fake in (demo, real):
             bot = botmod.Bot(cfg, api=fake, wait=waits.append, env={}, signal_source=FixedSource(), globber=lambda p: [])

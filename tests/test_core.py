@@ -135,10 +135,11 @@ class TestLotsForRisk:
 
 class TestConfig:
     def test_shipped_config_is_valid_and_safe(self) -> None:
-        cfg = Config.load(PROJECT_DIR / "config.json")
+        cfg = Config.load(PROJECT_DIR / "config.example.json")   # config.json is local and git-ignored
         assert cfg.symbols == ("EURUSD",)
-        assert cfg.account_mode == "real"
-        assert cfg.real_money_confirmed is True     # the owner's decision; see ADR-021
+        assert cfg.mode == "dry_run" and cfg.dry_run        # never sends until the owner changes it
+        assert cfg.expected_login is None and cfg.min_balance_usd == 30.0
+        assert cfg.sizing.min_viable_enabled is False
         assert cfg.risk_profile == "balanced"
         from mt5bot.profiles import effective_limits
 
@@ -168,7 +169,7 @@ class TestConfig:
             Config.load(path)
 
     def test_removed_v1_keys_explain_replacement(self) -> None:
-        with pytest.raises(ValueError, match="account_mode"):
+        with pytest.raises(ValueError, match="use mode"):
             Config.from_dict({"allow_live": True})
         with pytest.raises(ValueError, match="risk_per_trade_pct_demo"):
             Config.from_dict({"risk_per_trade_pct": 0.5})
@@ -185,7 +186,9 @@ class TestConfig:
         {"symbols": []}, {"symbols": [""]}, {"symbols": ["EURUSD", "EURUSD"]}, {"timeframe": "W1"},
         {"trading_hours_server": [8, 8]}, {"trading_hours_server": [-1, 10]}, {"trading_hours_server": [7]},
         {"bars": 100}, {"bars": True}, {"magic": 0}, {"magic": "123"},
-        {"account_mode": "live"}, {"real_money_confirmed": "yes"}, {"real_money_confirmed": 1},
+        {"mode": "real"}, {"mode": "LIVE"}, {"mode": "live"}, {"expected_login": 0}, {"min_balance_usd": -1},
+        {"account_mode": "demo"}, {"real_money_confirmed": True}, {"dry_run": True},
+        {"risk_limits": {"risk_pct_per_trade": 5.0}}, {"risk_limits": {"max_trades_per_day": 0}},
         {"risk_per_trade_pct_demo": 0}, {"max_open_positions_total": 0}, {"risk_profile": "yolo"},
         {"tiers": {"t2_enter_p": 0.5}}, {"tiers": {"exploration_day_pct": 5.0}}, {"universe": {"timeframes": ["W1"]}},
         {"capital": {"lock_fraction": 0.99}}, {"universe": {"max_spread_points_by_symbol": {"EURUSD": 0}}},
@@ -200,7 +203,7 @@ class TestConfig:
     def test_config_is_frozen(self) -> None:
         cfg = Config()
         with pytest.raises(AttributeError):
-            cfg.real_money_confirmed = True  # type: ignore[misc]
+            cfg.mode = "live"  # type: ignore[misc]
 
     @pytest.mark.parametrize("hour,window,expected", [
         (7, (7, 20), True), (19, (7, 20), True), (20, (7, 20), False), (6, (7, 20), False),
@@ -356,7 +359,8 @@ class TestEntries:
         worst_loss = -fake_mt5.order_calc_profit(fake_mt5.ORDER_TYPE_BUY, "EURUSD", req["volume"],
                                                  req["price"] + 10 * 0.00001, req["sl"])
         assert worst_loss <= 50.0
-        assert len(fake_mt5.checks) == 1  # order_check always precedes order_send
+        # The bot checks once while sizing; the adapter checks again right before order_send.
+        assert len(fake_mt5.checks) == 2 and fake_mt5.checks[-1] == fake_mt5.sends[-1]
 
     def test_commission_is_part_of_the_risk(self, make_bot, fake_mt5: FakeMT5) -> None:
         bot = started(make_bot(source=FixedSource("BUY", 0.0010), commission_per_lot=40.0))
@@ -382,7 +386,7 @@ class TestEntries:
         assert req["tp"] < req["price"] < req["sl"]
 
     def test_dry_run_checks_but_never_sends(self, make_bot, fake_mt5: FakeMT5, tmp_path: Path) -> None:
-        bot = started(make_bot(dry_run=True))
+        bot = started(make_bot(mode="dry_run"))
         fake_mt5.advance_bar("EURUSD")
         bot.run_once()
         assert fake_mt5.checks, "dry run must still call order_check"
@@ -614,7 +618,7 @@ class TestGuards:
         (tmp_path / "KILL").touch()
         assert bot.run() == botmod.EXIT_ERROR
 
-    def test_daily_loss_closes_bot_positions_and_halts(self, make_bot, fake_mt5: FakeMT5) -> None:
+    def test_daily_loss_halts_entries_and_closes_nothing(self, make_bot, fake_mt5: FakeMT5) -> None:
         mine = fake_mt5.add_position("EURUSD", "BUY", magic=510001, sl=1.09, tp=1.12)
         foreign = fake_mt5.add_position("EURUSD", "BUY", magic=42)
         bot = started(make_bot(source=FixedSource("SELL"), close_on_opposite=False, max_daily_loss_pct_demo=2.0))
@@ -623,8 +627,8 @@ class TestGuards:
         fake_mt5.advance_bar("EURUSD")
         bot.run_once()
         assert bot.guard.state.daily_halted
-        assert [r.get("position") for r in fake_mt5.sends] == [mine.ticket]
-        assert fake_mt5.positions == [foreign]
+        assert fake_mt5.sends == []                     # v4.3: the kill switch blocks entries only
+        assert fake_mt5.positions == [mine, foreign]    # positions keep their own SL/TP
         sends_before = len(fake_mt5.sends)
         fake_mt5.advance_bar("EURUSD")
         bot.run_once()

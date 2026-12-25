@@ -16,6 +16,7 @@ from typing import Iterable, Mapping, Optional
 
 REDACTED = "[REDACTED]"
 MIN_SECRET_LENGTH = 4
+MIN_ACCOUNT_DIGITS = 5     # shorter numbers would collide with prices, volumes and tickets
 
 SECRET_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "TELEGRAM_BOT_TOKEN", "MT5_PASSWORD",
                    "MT5BOT_PANEL_TOKEN")
@@ -34,6 +35,7 @@ class Redactor:
     def __init__(self, env: Optional[Mapping[str, str]] = None, names: Iterable[str] = SECRET_ENV_VARS) -> None:
         self._lock = threading.Lock()
         self._secrets: set[str] = set()
+        self._accounts: dict[str, re.Pattern[str]] = {}
         self.refresh(env if env is not None else os.environ, names)
 
     def refresh(self, env: Mapping[str, str], names: Iterable[str] = SECRET_ENV_VARS) -> None:
@@ -45,13 +47,23 @@ class Redactor:
             with self._lock:
                 self._secrets.add(value.strip())
 
+    def add_account_number(self, value: object) -> None:
+        """Mask a trading account number (``***321``) wherever it appears as a whole number."""
+        text = str(value or "").strip()
+        if text.isdigit() and len(text) >= MIN_ACCOUNT_DIGITS:
+            with self._lock:
+                self._accounts.setdefault(text, re.compile(rf"(?<!\d){text}(?!\d)"))
+
     def redact(self, text: object) -> str:
         out = str(text)
         with self._lock:
             secrets = sorted(self._secrets, key=len, reverse=True)
+            accounts = list(self._accounts.items())
         for secret in secrets:
             if secret in out:
                 out = out.replace(secret, REDACTED)
+        for number, pattern in accounts:
+            out = pattern.sub("***" + number[-3:], out)
         for pattern in PATTERNS:
             if pattern.groups >= 3:
                 out = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)

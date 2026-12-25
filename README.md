@@ -1,10 +1,20 @@
-# Bot de negociação para MetaTrader 5, versão 4.2 (Python, Windows)
+# Bot de negociação para MetaTrader 5, versão 4.3 (Python, Windows)
 
-> **Dinheiro real em risco por omissão.** Este sistema vem configurado para uma conta real. Os primeiros trades fazem-se com pouca evidência e podem perder. Contas pequenas sofrem muito com a granularidade dos lotes e com os custos. O bot não pode garantir lucro. Se quer apenas testar, use `start_bot_demo.bat`.
+> **Ensaio por omissão (`mode: dry_run`).** Sem mudar nada, o bot corre o processo completo, calcula lotes e verifica as ordens com `order_check`, mas **nunca envia uma ordem**. `demo` envia só numa conta demo. `live` (dinheiro real) exige cinco condições ao mesmo tempo (secção 8). Os primeiros trades fazem-se com pouca evidência e podem perder. Contas pequenas sofrem muito com a granularidade dos lotes e com os custos. O bot não pode garantir lucro.
+
+### Antes do primeiro arranque
+
+`config.json` já não vem no repositório. Copie o modelo e reveja-o:
+
+```
+copy config.example.json config.json
+```
+
+O modelo arranca em `dry_run`, com limites para contas pequenas (`risk_limits`, secção 8.7). As credenciais nunca vão para ficheiros: veja `.env.example` para os nomes das variáveis de ambiente.
 
 ## Começar em 5 minutos
 
-### Conta real (omissão)
+### Conta real (só leitura em `dry_run`; envio apenas em `live`)
 
 1. No MT5, abra **Ficheiro > Iniciar sessão na conta de negociação** e entre na conta real. Active o botão **Algo Trading**.
 2. Verifique sem enviar nenhuma ordem:
@@ -33,17 +43,17 @@
    start_bot_demo.bat
    ```
 
-   ou `python mt5_bot.py --account demo`.
+   ou `python mt5_bot.py --mode demo`.
 
-Para voltar à conta real: pare o bot, entre na conta real no MT5 e corra `start_bot.bat`. O painel nunca muda de modo, por segurança.
+Para a conta real: pare o bot, entre na conta real no MT5, ponha `"mode": "live"` no `config.json` com as restantes condições da secção 8 e corra `start_bot.bat`. O painel nunca muda de modo, por segurança.
 
 ### Conta errada
 
 | Modo | Conta no terminal | Resultado |
 |---|---|---|
-| `real` | demo | não negoceia, explica o que fazer, sai com o código 3 |
-| `demo` | real | não negoceia, explica o que fazer, sai com o código 3 |
-| `auto` | qualquer | aceita, com a faixa correcta |
+| `dry_run` | qualquer | corre tudo, nunca envia ordens |
+| `demo` | real | não negoceia, explica porquê, sai com o código 3 |
+| `live` | demo, outra conta ou sem confirmação | não negoceia, lista todas as razões, sai com o código 3 |
 
 O tipo de conta vem de `account_info().trade_mode`, nunca do nome do servidor. O supervisor não reinicia depois de um código 3.
 
@@ -55,7 +65,7 @@ O tipo de conta vem de `account_info().trade_mode`, nunca do nome do servidor. O
 4. Corra `preflight.bat`. Confirme o capital e o que é negociável.
 5. Corra `start_bot.bat`. A configuração é migrada sozinha, com cópia datada `config.json.bak-...`; a base de dados recebe as tabelas novas depois de uma cópia de segurança.
 6. No painel confirme o selo REAL, o modo, os trades restantes e a contagem do primeiro trade.
-7. Se usa o arranque automático, volte a correr `install_autostart.bat`, para registar `--account real`.
+7. Se usa o arranque automático, volte a correr `install_autostart.bat`. O antigo `--account real` é ignorado: o modo vem só do `config.json`.
 
 Reverter: `python mt5_bot.py --rollback-upgrade`.
 
@@ -106,7 +116,7 @@ Com estes valores, cada dia paga cerca de **3 trades** de exploração e cada se
 | Comando | O que faz |
 |---|---|
 | `python mt5_bot.py --preflight` | Verificação só de leitura. Não envia ordens. |
-| `python mt5_bot.py --account demo` | Escolhe o modo: `real`, `demo` ou `auto`. |
+| `python mt5_bot.py --mode demo` | Força `demo` ou `dry_run` nesta execução. `live` só pode vir do `config.json`. |
 | `python mt5_bot.py --recommend-config` | Escreve `config.recommended.json` para o saldo detectado. Não o aplica. |
 | `python mt5_bot.py --replay-day 2026-10-30` | Mostra o que esta versão teria feito nesse dia, com as velas em cache. Usa as posteriores de hoje, por isso sabe mais do que esse dia sabia. |
 | `python mt5_bot.py --models` | Lista as versões do modelo. |
@@ -368,23 +378,33 @@ Verifique o Python (depois de o instalar, secção 4) numa janela `cmd`:
 
 ---
 
-## 8. Selecção de conta: real por omissão, demo por opção
+## 8. Modos de execução: dry_run por omissão, demo, live
 
-O bot só negoceia a conta permitida pelo modo. Ao arrancar mostra sempre uma faixa, na consola, no registo e no painel, com a conta mascarada, o servidor, REAL ou DEMO, o capital, a moeda, a alavancagem, o tipo de margem, o perfil e os limites em dinheiro.
+O modo vem da chave `mode` do `config.json` e decide se uma ordem pode sair. Ao arrancar o bot mostra sempre uma faixa, na consola, no registo e no painel, com o modo, REAL ou DEMO, a conta mascarada, o servidor, o saldo, o capital, a alavancagem, o perfil e os limites em dinheiro.
 
 ### 8.1 O modo
 
 | Valor | Efeito |
 |---|---|
-| `"real"` (omissão) | Só uma conta real. Conta demo: sai com o código 3. |
-| `"demo"` | Só uma conta demo. Conta real: sai com o código 3 e nunca envia ordens. |
-| `"auto"` | Aceita a conta que estiver no terminal. |
+| `"dry_run"` (omissão) | Corre tudo: sinais, lotes, `order_check`. Escreve as ordens pretendidas no registo e em `trades.csv`. **Nunca chama `order_send`.** |
+| `"demo"` | Envia ordens só se `account_info().trade_mode` for DEMO. Conta real: sai com o código 3. |
+| `"live"` | Envia ordens com dinheiro real só se as cinco condições da secção 8.2 se verificarem. |
 
-`python mt5_bot.py --account real|demo|auto` tem prioridade sobre a configuração. Lançadores: `start_bot.bat` (real), `start_bot_demo.bat` (demo), `preflight.bat`. O painel mostra o modo mas não o pode mudar.
+`--dry-run` e `--mode dry_run|demo` têm prioridade sobre a configuração; nenhuma opção da linha de comandos escolhe `live`. Lançadores: `start_bot.bat` (o modo do `config.json`), `start_bot_demo.bat` (demo), `preflight.bat`. O painel mostra o modo mas não o pode mudar.
 
-### 8.2 Confirmação de dinheiro real
+O envio de ordens começa **desarmado** no próprio adaptador do MT5 e só é armado depois de o modo ser aprovado. Em `dry_run` nunca é armado: mesmo um erro de programação não consegue enviar uma ordem.
 
-`config.json` traz `"real_money_confirmed": true`. Um ficheiro sem essa chave recusa contas reais com o código 3: dinheiro real tem de estar escrito em algum sítio. `--confirm-real-money` confirma uma vez.
+### 8.2 As cinco condições do modo live
+
+O bot só envia ordens reais se **todas** se verificarem ao arrancar:
+
+1. `"mode": "live"` no `config.json` (nenhuma opção da linha de comandos o substitui);
+2. a variável de ambiente `TRADING_LIVE_CONFIRM` é exactamente `I ACCEPT REAL MONEY RISK`;
+3. o número da conta no terminal é igual a `expected_login` no `config.json`;
+4. `account_info().trade_mode` é REAL;
+5. o saldo é pelo menos `min_balance_usd` (a moeda da conta tem de ser USD).
+
+Se alguma falhar, o bot não negoceia, lista todas as razões no registo e sai com o código 3. Nunca passa sozinho para outro modo. Com `mode: live`, o `config.json` tem ainda de definir `risk_limits.max_daily_loss_pct` e `risk_limits.max_trades_per_day`; sem eles a configuração é recusada logo ao carregar.
 
 ### 8.3 Contagem de 10 segundos
 
@@ -405,6 +425,30 @@ Só os dados de mercado são partilhados, em `state/_shared/`: velas descarregad
 Por omissão usa a conta com sessão iniciada. Opcionalmente use `MT5_LOGIN`, `MT5_PASSWORD` e `MT5_SERVER` (secção 18). Nunca ficam em ficheiros, registos, base de dados ou painel.
 
 ---
+
+### 8.7 Limites para contas pequenas (`risk_limits`)
+
+| Chave | Modelo | Efeito |
+|---|---|---|
+| `risk_pct_per_trade` | `1.0` | Risco máximo por trade, em % do capital. Só aperta o perfil. |
+| `max_loss_usd_per_trade` | `null` | Tecto opcional em dinheiro por trade. |
+| `max_trades_per_day` | `5` | Entradas por dia de negociação. Guardado em `risk_state.json`: um reinício não o repõe. |
+| `max_daily_loss_pct` | `3.0` | Kill switch diário: perdas realizadas mais flutuantes desde o início do dia. Ao atingir, bloqueia novas entradas até ao dia seguinte. **Não fecha posições**: ficam com o seu SL/TP. |
+| `max_open_positions` | `2` | Posições abertas do bot. |
+| `trading_day_utc_offset_hours` | `1` | O dia começa às 00:00 UTC+1. Desvio fixo: não acompanha a hora de Verão. |
+
+O lote vem do risco, nunca de um lote fixo: perda no stop = `distância do stop / trade_tick_size * trade_tick_value * lotes`, arredondado **para baixo** ao `volume_step`. Se o lote ficar abaixo do `volume_min`, o bot **não arredonda para cima**: calcula o risco no lote mínimo e, se passar do permitido, salta o trade e regista `SKIPPED: min_lot_risk_exceeds_limit` com os números. Exemplo: com 30 USD e 1% de risco (0,30 USD), um stop de 30 pips em EURUSD arrisca cerca de 3 USD no lote mínimo de 0,01, e o trade é saltado. Em contas de 30 a 50 USD isto acontece na maior parte dos sinais: é o comportamento correcto, não uma avaria.
+
+A excepção de lote mínimo das versões anteriores (`sizing.min_viable_enabled`) passou a estar desligada por omissão.
+
+### 8.8 Registo e auditoria
+
+Na pasta de estado da conta (`state/<servidor>_<conta>/`):
+
+- `audit.jsonl` (rotativo): uma linha JSON por sinal, decisão de lote, motivo de salto, resultado de `order_check`, pedido de ordem, código de retorno, preço de execução e mudança de posição;
+- `trades.csv`: uma linha por evento de trade com data UTC, símbolo, lado, lotes, entrada, SL, TP, risco em USD, modo, ticket e resultado.
+
+Nenhum dos dois guarda palavras-passe, tokens ou o número completo da conta.
 
 ## 9. Como o bot decide
 
@@ -823,8 +867,9 @@ A referência completa de todas as chaves está em [docs/CONFIG.md](docs/CONFIG.
 | `trading_hours_server` | `[2, 22]` | Janela de entradas na hora do **servidor**. |
 | `tiers.exploration_enabled` / `tiers.exploration_slots` | `true` / 2 | Trades de exploração com micro risco. |
 | `flow_doctor.enabled` | `true` | Ajustes automáticos limitados quando o bot está parado sem razão. |
-| `account_mode` / `real_money_confirmed` | `"real"` / `true` no `config.json` | Secção 8. |
-| `dry_run` | `false` | Tudo menos enviar ordens. |
+| `mode` | `"dry_run"` | `dry_run`, `demo` ou `live`. Secção 8. |
+| `expected_login` / `min_balance_usd` | `null` / `30.0` | Obrigatórios em `live`. Secção 8.2. |
+| `risk_limits` | ver secção 8.7 | Limites por trade e por dia. |
 | `team.team_mode` | `"auto"` | Secção 10.5. |
 | `claude.enabled` | `false` | Secção 11. |
 | `panel.enabled` / `panel.port` | `true` / 8765 | Secção 12. |
@@ -866,7 +911,7 @@ Um `config.json` de uma versão anterior é migrado com avisos: as chaves que de
 
 1. Demo, perfil `balanced`, várias semanas. Acompanhe os níveis e o funil.
 2. Veja `python mt5_bot.py --risk-report --risk-profile conservative` e decida o perfil com os números à frente.
-3. Real com capital pequeno, perfil `conservative`, `real_money_confirmed` e o supervisor.
+3. Real com capital pequeno, perfil `conservative`, `mode: live` com as cinco condições da secção 8.2 e o supervisor.
 
 ---
 
@@ -883,7 +928,7 @@ start_supervisor.bat
 
 Com `"panel": {"enabled": true}` (a omissão) o supervisor arranca também o painel (secção 12) e reinicia-o se cair; se o painel cair 10 vezes numa hora, o supervisor desiste dele e o bot continua. `start_supervisor.bat --no-panel` arranca só o bot.
 
-Para contas reais com arranque automático, use `"real_money_confirmed": true` no `config.json` (ou `start_supervisor.bat --confirm-real-money`). O registo do supervisor fica em `supervisor.log`.
+Para contas reais com arranque automático, `TRADING_LIVE_CONFIRM` tem de existir como variável de ambiente do utilizador (`setx`), além de `mode: live` no `config.json`. O registo do supervisor fica em `supervisor.log`.
 
 ### 15.2 Arranque automático com o Windows
 
@@ -982,7 +1027,7 @@ Siga [docs/UPGRADE.md](docs/UPGRADE.md): parar, copiar a pasta inteira, copiar o
 | Parar com calma | **Ctrl+C** na janela do bot (ou do supervisor). | Ficam abertas, protegidas por SL/TP no servidor. |
 | Parar e fechar tudo (emergência) | `cd /d C:\mt5-bot` e `type nul > KILL` | O bot fecha **as suas** posições e termina. O supervisor não o reinicia. |
 | Voltar a usar depois do kill switch | `del KILL` e arranque de novo. | Enquanto o `KILL` existir, o bot fecha as posições e sai sempre que arrancar. |
-| Pausar novas entradas sem parar | `"dry_run": true` no `config.json` (recarga automática), ou **Pausar novas entradas** no painel (secção 12.6), ou `type nul > state\<servidor>_<login>\PAUSE_ENTRIES`. | Continuam com SL/TP e gestão normal. |
+| Pausar novas entradas sem parar | **Pausar novas entradas** no painel (secção 12.6), ou `type nul > state\<servidor>_<login>\PAUSE_ENTRIES`. Mudar `mode` exige reinício. | Continuam com SL/TP e gestão normal. |
 | Desfazer uma mudança de nível | `python mt5_bot.py --history`, escolha o número da mudança e `python mt5_bot.py --rollback 7` | O braço volta ao nível anterior, fixo durante 24 horas (as descidas por evidência continuam). |
 | Retomar depois do disjuntor de drawdown | Leia `state\<conta>\RESUME_REQUIRED.txt` e depois `python mt5_bot.py --resume` | O pico e o piso de lucros recomeçam no capital desse momento. |
 | Recomeçar o piso de lucros | `python mt5_bot.py --rebase-floor` (fica na auditoria) | Nenhum efeito directo; o risco passa a contar a partir do capital actual. |

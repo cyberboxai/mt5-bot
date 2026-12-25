@@ -24,19 +24,23 @@ from .config_blocks import (BLOCKS, BudgetConfig, CapacityConfig, CapitalConfig,
                             EntryGatesConfig, ExecutionConfig, GovernanceConfig, LearningConfig, OpsConfig,
                             PortfolioConfig, ScalingGatesConfig, SizingConfig, SloConfig, StartupConfig, TailConfig,
                             FlowDoctorConfig, ManagementConfig, NewsConfig, NotificationsConfig, PanelConfig,
-                            ResearchConfig, TeamConfig, TiersConfig, UniverseConfig, parse_block)
+                            ResearchConfig, RiskLimitsConfig, TeamConfig, TiersConfig, UniverseConfig, parse_block)
+from .modes import DEFAULT_MODE, MODES
 from .profiles import PROFILE_NAMES
 
 log = logging.getLogger("mt5_bot")
 
-CONFIG_VERSION = "4.2"
+CONFIG_VERSION = "4.3"
 TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
 TIMEFRAME_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400, "D1": 86400}
-ACCOUNT_MODES = ("real", "demo", "auto")
 
 # v1 keys that no longer exist, with what replaces them. A clear message beats "unknown key".
 REMOVED_KEYS = {
-    "allow_live": "use account_mode and real_money_confirmed (or --confirm-real-money)",
+    "allow_live": "use mode (dry_run, demo or live)",
+    "account_mode": "use mode (dry_run, demo or live); live also needs expected_login, min_balance_usd and "
+                    "the TRADING_LIVE_CONFIRM environment variable",
+    "real_money_confirmed": "use mode live with expected_login, min_balance_usd and TRADING_LIVE_CONFIRM",
+    "dry_run": "use mode: dry_run",
     "risk_per_trade_pct": "use risk_per_trade_pct_demo and risk_per_trade_pct_real",
     "max_daily_loss_pct": "use max_daily_loss_pct_demo and max_daily_loss_pct_real",
     "fast_ema": "strategy parameters are now chosen by research inside bounds defined in code",
@@ -49,7 +53,7 @@ REMOVED_KEYS = {
 
 # Keys whose change needs a restart: identity, account policy and storage locations.
 RESTART_KEYS = frozenset({
-    "symbols", "timeframe", "magic", "account_mode", "real_money_confirmed", "state_root",
+    "symbols", "timeframe", "magic", "mode", "expected_login", "min_balance_usd", "risk_limits", "state_root",
     "reports_dir", "health_file", "log_file", "mt5_path", "kill_switch_file", "panel", "universe", "startup",
     "sizing", "budget", "entry_gates", "scaling_gates", "capacity",    # risk appetite: never loosened at runtime
 })
@@ -120,11 +124,11 @@ class Config:
     history_months: int = 12
     magic: int = 510001
 
-    # ---- account policy
-    # ``real`` is the default. ``real_money_confirmed`` stays False here on purpose: the shipped
-    # config.json states it, so a file that never mentions real money refuses instead of trading.
-    account_mode: str = "real"
-    real_money_confirmed: bool = False
+    # ---- execution mode (see modes.py): dry_run (default, never sends), demo or live.
+    # live also needs expected_login, min_balance_usd and the TRADING_LIVE_CONFIRM variable.
+    mode: str = DEFAULT_MODE
+    expected_login: Optional[int] = None
+    min_balance_usd: Optional[float] = None
 
     # ---- risk: the profile sets every number; the optional caps below can only tighten it
     risk_profile: str = "balanced"
@@ -163,7 +167,6 @@ class Config:
     reoptimize_every_days: float = 7
 
     # ---- operations
-    dry_run: bool = False
     poll_seconds: float = 5.0
     closed_market_poll_seconds: float = 60.0
     heartbeat_minutes: float = 30.0
@@ -208,6 +211,12 @@ class Config:
     learning: LearningConfig = dc_field(default_factory=LearningConfig)
     slo: SloConfig = dc_field(default_factory=SloConfig)
     capacity: CapacityConfig = dc_field(default_factory=CapacityConfig)
+    risk_limits: RiskLimitsConfig = dc_field(default_factory=RiskLimitsConfig)
+
+    @property
+    def dry_run(self) -> bool:
+        """True in mode ``dry_run``: the pipeline runs, ``order_send`` is never called."""
+        return self.mode == "dry_run"
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Config":
@@ -306,9 +315,7 @@ class Config:
         _check_int("history_months", self.history_months, minimum=4, maximum=60)
         _check_int("magic", self.magic, minimum=1)
 
-        if self.account_mode not in ACCOUNT_MODES:
-            raise ValueError(f"account_mode must be one of {', '.join(ACCOUNT_MODES)}, got {self.account_mode!r}")
-        _check_bool("real_money_confirmed", self.real_money_confirmed)
+        self._validate_mode()
 
         if self.risk_profile not in PROFILE_NAMES:
             raise ValueError(f"risk_profile must be one of {', '.join(PROFILE_NAMES)}, got {self.risk_profile!r}")
@@ -343,7 +350,6 @@ class Config:
 
         self._validate_research()
 
-        _check_bool("dry_run", self.dry_run)
         _check_number("poll_seconds", self.poll_seconds, low=1)
         _check_number("closed_market_poll_seconds", self.closed_market_poll_seconds, low=1)
         _check_number("heartbeat_minutes", self.heartbeat_minutes, low=0, low_inclusive=False)
@@ -368,6 +374,24 @@ class Config:
             if not isinstance(value, cls):
                 raise ValueError(f"{block} must be a JSON object")
             value.validate()
+
+    def _validate_mode(self) -> None:
+        if self.mode not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}, got {self.mode!r}")
+        if self.expected_login is not None:
+            _check_int("expected_login", self.expected_login, minimum=1)
+        if self.min_balance_usd is not None:
+            _check_number("min_balance_usd", self.min_balance_usd, low=0, low_inclusive=False)
+        if self.mode != "live":
+            return
+        # Fail fast: a live config must state every limit explicitly instead of inheriting one.
+        missing = [name for name, value in (("expected_login", self.expected_login),
+                                            ("min_balance_usd", self.min_balance_usd),
+                                            ("risk_limits.max_daily_loss_pct", self.risk_limits.max_daily_loss_pct),
+                                            ("risk_limits.max_trades_per_day", self.risk_limits.max_trades_per_day))
+                   if value is None]
+        if missing:
+            raise ValueError(f"mode live needs explicit values for: {', '.join(missing)}")
 
     def _validate_research(self) -> None:
         from .strategies import library_names
@@ -402,6 +426,23 @@ class Config:
                 "trading_hours_server must be [start, end) with 0 <= start <= 23, "
                 f"0 <= end <= 24 and start != end; got {list(window)}"
             )
+
+
+EXAMPLE_CONFIG = "config.example.json"
+
+
+def resolve_config_path(path: str | os.PathLike[str], allow_example: bool = False) -> Path:
+    """The config file to load. A missing file is an error with instructions, except where nothing can
+    reach a broker (simulation, panel demo): there the committed example is used instead."""
+    target = Path(path)
+    if target.exists():
+        return target
+    example = target.with_name(EXAMPLE_CONFIG)
+    if allow_example and example.exists():
+        log.warning("%s not found; using %s (simulation only)", target, example)
+        return example
+    raise ValueError(f"{target} not found. Copy {EXAMPLE_CONFIG} to {target.name} and review it: it starts in mode "
+                     "dry_run, which never sends an order.")
 
 
 # Where files live says nothing about how decisions are made: a replay in another folder must match.

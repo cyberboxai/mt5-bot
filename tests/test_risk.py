@@ -165,9 +165,13 @@ class TestForbiddenBehaviours:
 
     def test_min_lot_exception_needs_an_explicit_cap(self, manager: RiskManager) -> None:
         exc = dataclasses.replace(plan(volume=0.01, loss_per_lot=210.0, risk_pct=0.021), exception=True)
-        assert not manager.approve_entry(ctx(exc, allowed_risk_pct=0.01))[0]          # no cap: refused
-        assert manager.approve_entry(ctx(exc, allowed_risk_pct=0.01, exception_cap_pct=0.05))[0]
-        assert not manager.approve_entry(ctx(exc, allowed_risk_pct=0.01, exception_cap_pct=0.02))[0]
+        # v4.3: the exception is off by default, so even an explicit cap is refused
+        assert not manager.approve_entry(ctx(exc, allowed_risk_pct=0.01, exception_cap_pct=0.05))[0]
+        opted_in = RiskManager(Config.from_dict({"risk_per_trade_pct_demo": 0.5, "max_total_open_risk_pct": 2.0,
+                                                 "sizing": {"min_viable_enabled": True}}), is_real=False)
+        assert not opted_in.approve_entry(ctx(exc, allowed_risk_pct=0.01))[0]          # no cap: refused
+        assert opted_in.approve_entry(ctx(exc, allowed_risk_pct=0.01, exception_cap_pct=0.05))[0]
+        assert not opted_in.approve_entry(ctx(exc, allowed_risk_pct=0.01, exception_cap_pct=0.02))[0]
 
     def test_slippage_pause(self, manager: RiskManager) -> None:
         ok, reason = manager.approve_entry(ctx(plan(), slippage_paused=True))

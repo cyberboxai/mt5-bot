@@ -48,8 +48,11 @@ V30_CONFIG = {
 class TestSingleSystem:
     def test_no_engine_or_mode_switch_exists(self) -> None:
         names = {f.name for f in dataclasses.fields(Config)}
-        for forbidden in ("engine", "engine_mode", "v2", "v3", "mode", "use_v2", "adaptive_engine"):
+        for forbidden in ("engine", "engine_mode", "v2", "v3", "use_v2", "adaptive_engine"):
             assert forbidden not in names
+        # ``mode`` exists since v4.3, but it is the execution mode (dry_run/demo/live), not an engine switch
+        from mt5bot.modes import MODES
+        assert MODES == ("dry_run", "demo", "live") and Config().mode == "dry_run"
         flags = {a for a in inspect.getsource(cli.parse_args).split('"') if a.startswith("--")}
         assert not [f for f in flags if "v2" in f or "engine" in f]
         for module in ("engine", "cycle"):
@@ -94,7 +97,9 @@ class TestConfigMigration:
         for key in SUPERSEDED_BY_TIERS:
             if key in V30_CONFIG:
                 assert legacy[key] == V30_CONFIG[key]  # nothing silently discarded
-        assert legacy["max_spread_points"] == 20 and migrated["config_version"] == "4.2"
+        assert legacy["max_spread_points"] == 20 and migrated["config_version"] == "4.3"
+        assert migrated["mode"] == "dry_run"
+        assert migrated["_legacy_v42"] == {"account_mode": "any", "real_money_confirmed": False, "dry_run": False}
         assert len(notices) >= 10 and any("POINTS" in n for n in notices)
         original = tmp_path / "config.json"
         original.write_text(json.dumps(V30_CONFIG), encoding="utf-8")
@@ -105,7 +110,7 @@ class TestConfigMigration:
         assert migrate_config_dict(json.loads(target.read_text()))[1] == []  # already current: no notices
 
     def test_shipped_config_needs_no_migration(self) -> None:
-        _cfg, notices, _m = Config.load_with_notices(PROJECT / "config.json")
+        _cfg, notices, _m = Config.load_with_notices(PROJECT / "config.example.json")
         assert notices == []
 
 

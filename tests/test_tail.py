@@ -79,7 +79,8 @@ def test_margin_guard_blocks_in_the_pipeline(make_bot, fake_mt5: FakeMT5) -> Non
 
 
 def test_stop_out_quoted_in_money_is_converted(make_bot) -> None:
-    bot = make_bot()
+    # The minimum-lot exception (off by default since v4.3) lets this small order reach the margin guard.
+    bot = make_bot(sizing={"min_viable_enabled": True})
     bot.startup()
     intent = EntryIntent(Signal("BUY", 0.0010, 2.0, 3.0), None, "s", "s", timeframe="M15", bar_time=1, risk_pct=0.2)
     acc = SimpleNamespace(equity=1000.0, leverage=100, margin=900.0, margin_so_so=800.0, margin_so_mode=1)
@@ -352,9 +353,15 @@ def closed_trades(bot: Any, pnls: list[float], tier: str = "T2") -> None:
         bot.registry.close_trade(tid, 1.1, pnl, pnl / 10.0, "closed at broker")
 
 
+# A real account in mode live with every gate condition met (v4.3), with loose limits so the tail rules decide.
+LIVE_ENV = {"TRADING_LIVE_CONFIRM": "I ACCEPT REAL MONEY RISK"}
+LIVE = {"mode": "live", "expected_login": 87654321, "min_balance_usd": 30.0,
+        "risk_limits": {"max_daily_loss_pct": 5.0, "max_trades_per_day": 50}}
+
+
 def real_bot(make_bot: Any, fake_mt5: FakeMT5, **kw: Any) -> Any:
     fake_mt5.account.trade_mode = fake_mt5.ACCOUNT_TRADE_MODE_REAL
-    bot = make_bot(confirm_real_money=True, **kw)
+    bot = make_bot(env=dict(LIVE_ENV), **{**LIVE, **kw})
     bot.startup()
     return bot
 
@@ -396,7 +403,7 @@ def test_research_only_survives_a_restart_and_needs_an_explicit_command(make_bot
     bot._check_governance(fake_mt5.account)
     state_dir = bot.state_dir
     bot.close()
-    again = make_bot(cfg=bot.base_cfg, confirm_real_money=True)
+    again = make_bot(cfg=bot.base_cfg, env=dict(LIVE_ENV))
     again.startup()
     assert again.research_only
     again.close()
@@ -404,7 +411,7 @@ def test_research_only_survives_a_restart_and_needs_an_explicit_command(make_bot
     cfg.write_text(json.dumps({"state_root": str(state_dir.parent)}))
     assert cli.main(["--config", str(cfg), "--state-dir", str(state_dir), "--reenable-real"]) == 0
     assert "allowed again" in capsys.readouterr().out
-    third = make_bot(cfg=bot.base_cfg, confirm_real_money=True)
+    third = make_bot(cfg=bot.base_cfg, env=dict(LIVE_ENV))
     third.startup()
     assert third.research_only is None
 

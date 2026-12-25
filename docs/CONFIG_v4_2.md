@@ -2,6 +2,8 @@
 
 Referência das chaves novas, migração automática e configuração recomendada. A referência geral continua em `docs/CONFIG.md`.
 
+> **Histórico.** Desde a v4.3, `account_mode`, `real_money_confirmed` e `dry_run` foram substituídos por `mode` (`dry_run`, `demo`, `live`). A migração para a v4.3 nunca escolhe `live`: uma configuração antiga fica em `dry_run`, ou em `demo` se era só demo. Ver README, secção 8.
+
 ## Migração da configuração
 
 Ao arrancar, se `config.json` estiver num formato antigo, o bot guarda uma cópia datada (`config.json.bak-AAAAMMDD-HHMMSS`) e reescreve o ficheiro no formato actual. Uma cópia nunca é apagada. O que muda:

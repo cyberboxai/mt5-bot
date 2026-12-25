@@ -944,7 +944,7 @@ class OpsConfig:
 class SizingConfig:
     """Broker-granularity sizing (see ``mt5bot.feasibility``). Null values use the profile."""
 
-    min_viable_enabled: bool = True
+    min_viable_enabled: bool = False   # opt-in: the minimum lot above the per-trade risk
     min_viable_risk_cap_pct: Optional[float] = None
 
     @classmethod
@@ -1118,6 +1118,40 @@ class CapacityConfig:
         _num("capacity.hysteresis", self.hysteresis, 0.0, 0.5)
 
 
+@dataclass(frozen=True)
+class RiskLimitsConfig:
+    """Per-trade and per-day limits for small accounts. Every value can only tighten the profile.
+
+    ``risk_pct_per_trade`` caps the per-trade risk of every tier (percent of equity);
+    ``max_loss_usd_per_trade`` caps it in money. ``max_daily_loss_pct`` is the kill switch: new
+    entries stop for the rest of the trading day (open positions keep their SL/TP and are not
+    closed). The trading day starts at 00:00 in UTC + ``trading_day_utc_offset_hours`` (a fixed
+    offset: it does not follow daylight saving). Null values leave the profile in charge."""
+
+    risk_pct_per_trade: float = 1.0
+    max_loss_usd_per_trade: Optional[float] = None
+    max_trades_per_day: Optional[int] = None
+    max_daily_loss_pct: Optional[float] = None
+    max_open_positions: Optional[int] = None
+    trading_day_utc_offset_hours: float = 1.0
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "RiskLimitsConfig":
+        cfg = _build(cls, "risk_limits", data)
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        _num("risk_limits.risk_pct_per_trade", self.risk_pct_per_trade, 0.01, limits.MAX_RISK_PER_TRADE_PCT)
+        _opt_num("risk_limits.max_loss_usd_per_trade", self.max_loss_usd_per_trade, 0.01, 1e9)
+        if self.max_trades_per_day is not None:
+            _int("risk_limits.max_trades_per_day", self.max_trades_per_day, 1, limits.MAX_TRADES_PER_DAY)
+        _opt_num("risk_limits.max_daily_loss_pct", self.max_daily_loss_pct, 0.1, limits.MAX_DAILY_LOSS_PCT)
+        if self.max_open_positions is not None:
+            _int("risk_limits.max_open_positions", self.max_open_positions, 1, limits.MAX_OPEN_POSITIONS)
+        _num("risk_limits.trading_day_utc_offset_hours", self.trading_day_utc_offset_hours, -12, 14)
+
+
 BLOCKS: dict[str, type] = {
     "claude": ClaudeConfig,
     "team": TeamConfig,
@@ -1144,6 +1178,7 @@ BLOCKS: dict[str, type] = {
     "slo": SloConfig,
     "capacity": CapacityConfig,
     "ops": OpsConfig,
+    "risk_limits": RiskLimitsConfig,
 }
 
 

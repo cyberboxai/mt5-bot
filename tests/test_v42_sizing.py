@@ -25,6 +25,14 @@ from mt5bot.risk import EntryContext, RiskManager, SymbolSpec, TradePlan, lots_f
 from mt5bot.strategies.base import Signal
 from mt5bot.tiers import exploration_room, server_day_start
 
+# v4.3 made the minimum-lot exception opt-in and capped every profile at risk_limits.risk_pct_per_trade
+# (1.0 by default). These v4.2 scenarios test the opt-in path, so they enable it explicitly.
+OPT_IN: dict[str, Any] = {"sizing": {"min_viable_enabled": True}, "risk_limits": {"risk_pct_per_trade": 2.0}}
+
+
+def v42_cfg(sizing: Any = None, **kw: Any) -> Config:
+    return Config.from_dict({**OPT_IN, **kw, "sizing": {**OPT_IN["sizing"], **(sizing or {})}})
+
 PROJECT = Path(__file__).resolve().parent.parent
 
 # Fake specs with realistic minimums, steps, maximums, contract sizes and tick values.
@@ -52,7 +60,7 @@ def candidate(name: str, fx: float = 1.0) -> tuple[fz.Candidate, SymbolSpec]:
 
 
 def rules(profile: str = "aggressive") -> fz.FeasibilityRules:
-    lim = effective_limits(Config(risk_profile=profile), True)
+    lim = effective_limits(v42_cfg(risk_profile=profile), True)
     return fz.FeasibilityRules(lim.min_viable_cap_pct, lim.t1_risk_pct, 150.0)
 
 
@@ -156,6 +164,8 @@ class TestVolumeArithmetic:
 class TestNoFixedMoney:
     def test_no_balance_band_survives_in_the_code(self) -> None:
         text = "\n".join(p.read_text(encoding="utf-8") for p in (PROJECT / "mt5bot").rglob("*.py"))
+        # min_balance_usd (v4.3) is the owner's explicit floor, not a balance band: it never changes sizing
+        text = text.replace("min_balance_usd", "").replace("MIN_BALANCE_CURRENCY", "")
         for name in ("LARGE_ACCOUNT_REF", "small_account_equity", "large_account_factor", "min_balance", "max_balance"):
             assert name not in text.replace('"small_account_equity"', "").replace("'tail.small_account_equity'", "")
 
@@ -200,7 +210,7 @@ class TestProfiles:
         ("aggressive", 0.50, 1.00, 2.00, 2.00, 5.0, 10.0, 4)])
     def test_documented_numbers(self, name: str, t1: float, t2: float, t3: float, cap: float, daily: float, weekly: float,
                                 trades: int) -> None:
-        lim = effective_limits(Config(risk_profile=name), True)
+        lim = effective_limits(v42_cfg(risk_profile=name), True)
         assert (lim.t1_risk_pct, lim.t2_risk_pct, lim.t3_risk_pct, lim.min_viable_cap_pct) == (t1, t2, t3, cap)
         assert (lim.daily_loss_pct, lim.weekly_loss_pct, lim.explore_trades_day) == (daily, weekly, trades)
 
@@ -211,12 +221,16 @@ class TestProfiles:
         assert lim.t3_risk_pct <= 2.0 and lim.min_viable_cap_pct <= 2.0 and lim.daily_loss_pct <= 5.0
         assert lim.max_open_risk_pct <= 4.0 and lim.drawdown_breaker_pct <= 20.0
 
+    @pytest.mark.parametrize("name", PROFILE_NAMES)
+    def test_v43_defaults_cap_every_profile(self, name: str) -> None:
+        lim = effective_limits(Config(risk_profile=name), True)
+        assert lim.t3_risk_pct <= 1.0 and lim.min_viable_cap_pct == 0.0     # 1 % per trade, no exception
+
     def test_aggressive_ratchet_locks_30_percent(self) -> None:
         assert effective_limits(Config(risk_profile="aggressive"), True).lock_fraction == 0.30
 
     def test_user_cap_binds_the_minimum_viable_cap(self) -> None:
-        cfg = Config(risk_profile="aggressive", sizing={"min_viable_risk_cap_pct": 0.8})  # type: ignore[arg-type]
-        cfg = Config.from_dict({"risk_profile": "aggressive", "sizing": {"min_viable_risk_cap_pct": 0.8}})
+        cfg = v42_cfg(risk_profile="aggressive", sizing={"min_viable_risk_cap_pct": 0.8})
         assert effective_limits(cfg, True).min_viable_cap_pct == 0.8
         off = Config.from_dict({"sizing": {"min_viable_enabled": False}})
         assert effective_limits(off, True).min_viable_cap_pct == 0.0
@@ -237,7 +251,7 @@ class TestRiskLayerAtTheMinimumLot:
                             exception_cap_pct=2.0, **kw)
 
     def manager(self) -> RiskManager:
-        return RiskManager(Config(risk_profile="aggressive"), True)
+        return RiskManager(v42_cfg(risk_profile="aggressive"), True)
 
     def test_minimum_lot_has_its_own_exposure_cap(self) -> None:
         plan = self.plan(0.01, True, 1.0)
@@ -349,7 +363,7 @@ def test_owner_account_places_minimum_viable_trades(make_bot, fake_mt5: FakeMT5,
     """At both the inferred equity and the spec's 110 USD, each arm trades instead of blocking 100%."""
     symbol = name.split()[0]
     owner_terminal(fake_mt5, equity)
-    bot = make_bot(source=Scripted({symbol: t1(STOPS_65[name])}), risk_profile="aggressive", symbols=(symbol,),
+    bot = make_bot(**OPT_IN, source=Scripted({symbol: t1(STOPS_65[name])}), risk_profile="aggressive", symbols=(symbol,),
                    risk_per_trade_pct_demo=None, max_daily_loss_pct_demo=None, commission_per_lot=0.0,
                    deviation_points=0, max_total_open_risk_pct=None, max_drawdown_from_peak_pct=None,
                    max_open_positions_total=None, universe={"max_spread_to_stop": 1.0})
@@ -365,7 +379,7 @@ def test_owner_account_places_minimum_viable_trades(make_bot, fake_mt5: FakeMT5,
 
 def test_gold_is_skipped_with_a_reason_before_it_counts_as_a_signal(make_bot, fake_mt5: FakeMT5) -> None:
     owner_terminal(fake_mt5, 110.0)
-    bot = make_bot(source=None, risk_profile="aggressive", symbols=("EURUSD",), team=False,
+    bot = make_bot(**OPT_IN, source=None, risk_profile="aggressive", symbols=("EURUSD",), team=False,
                    risk_per_trade_pct_demo=None, commission_per_lot=0.0, universe={"candidates": ["EURUSD"]})
     bot.startup()
     bot.specs["XAUUSD"] = SymbolSpec.from_info(fake_mt5.symbols["XAUUSD"])
@@ -376,7 +390,7 @@ def test_gold_is_skipped_with_a_reason_before_it_counts_as_a_signal(make_bot, fa
 
 def test_below_the_floor_explains_itself_and_a_deposit_starts_trading(make_bot, fake_mt5: FakeMT5) -> None:
     owner_terminal(fake_mt5, 3.0)
-    bot = make_bot(source=None, risk_profile="aggressive", symbols=("EURUSD",), team=False, commission_per_lot=0.0,
+    bot = make_bot(**OPT_IN, source=None, risk_profile="aggressive", symbols=("EURUSD",), team=False, commission_per_lot=0.0,
                    risk_per_trade_pct_demo=None, universe={"candidates": ["EURUSD"], "timeframes": ["M15"]})
     bot.startup()
     fake_mt5.rates["EURUSD"] = make_rates(1.1 + 0.0004 * np.sin(np.arange(1200) / 5.0), half_range=0.0003)
@@ -564,7 +578,7 @@ def test_after_a_loss_the_minimum_lot_keeps_its_size_but_not_more_money(make_bot
     owner_terminal(fake_mt5, 65.09)
     source = Scripted({"EURUSD": EntryIntent(Signal("BUY", 0.000275, 1.5, 3.0), None, "s", "s", arm_id=7, tier="T1",
                                              exploration=True, timeframe="M15")})
-    bot = make_bot(source=source, risk_profile="aggressive", symbols=("EURUSD",), risk_per_trade_pct_demo=None,
+    bot = make_bot(**OPT_IN, source=source, risk_profile="aggressive", symbols=("EURUSD",), risk_per_trade_pct_demo=None,
                    max_daily_loss_pct_demo=None, commission_per_lot=0.0, deviation_points=0,
                    universe={"max_spread_to_stop": 1.0})
     bot.startup()

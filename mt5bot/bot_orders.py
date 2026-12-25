@@ -107,6 +107,10 @@ class OrdersMixin:
         except RiskViolation as exc:
             return block("RISK_STOPS", f"request blocked by the risk layer: {exc}", logging.ERROR)
         check = self.broker.check(request)
+        self._audit("order_check", symbol=symbol, side=sig.side, lots=request.volume, price=request.price,
+                    sl=request.sl, tp=request.tp, retcode=None if check is None else check.retcode,
+                    retcode_name=oc.retcode_name(None if check is None else check.retcode),
+                    comment="" if check is None else check.comment)
         if check is None:
             return block("ORDER_CHECK_FAIL", f"order_check returned nothing ({self._last_error()}); skipping")
         if check.retcode not in (0, oc.RC_DONE):
@@ -120,6 +124,9 @@ class OrdersMixin:
                      multiplier, intent.tier)
             self._record("execution", "pass", "DRY_RUN", symbol, tf, arm_id=intent.arm_id, bar_time=intent.bar_time,
                          values={"tier": intent.tier, "volume": plan.volume})
+            if self.audit is not None:
+                self.audit.trade(symbol, sig.side, plan.volume, float(request.price), float(request.sl),
+                                 float(request.tp), plan.planned_risk, None, "DRY_RUN: not sent")
             return EntryOutcome(True, "dry run: order_check OK, not sent", sent=False, ok=True, volume=plan.volume,
                                 price=float(request.price), sl=float(request.sl), tp=float(request.tp),
                                 dry_run=True, base_volume=base_volume, risk_pct=plan.risk_pct, code="DRY_RUN")
@@ -130,6 +137,9 @@ class OrdersMixin:
         def fresh() -> Any:
             return self.market.tick(symbol)
 
+        self._audit("order_request", client_id=cid, symbol=symbol, side=sig.side, lots=request.volume,
+                    price=request.price, sl=request.sl, tp=request.tp, deviation=request.deviation,
+                    magic=request.magic, filling=request.filling)
         try:
             report = self.engine.open(cid, build, tick, fresh, wire_plan, meta, decision_id)
         except RiskViolation as exc:
@@ -137,7 +147,15 @@ class OrdersMixin:
         if report.retcode == oc.RC_MARKET_CLOSED:
             self._closed_until[symbol] = self._monotonic() + MARKET_CLOSED_BACKOFF_SECONDS
         self._record_tca(cid, symbol, meta, report)
+        self._audit("order_result", client_id=cid, symbol=symbol, retcode=report.retcode,
+                    retcode_name=oc.retcode_name(report.retcode), state=report.state.value, ok=report.ok,
+                    fill_price=report.fill_price, filled_lots=report.filled_volume,
+                    ticket=report.position_ticket or report.ticket, reason=report.reason[:200])
         if not report.ok:
+            if self.audit is not None:
+                self.audit.trade(symbol, sig.side, plan.volume, float(request.price), float(request.sl),
+                                 float(request.tp), plan.planned_risk, None,
+                                 f"FAILED {oc.retcode_name(report.retcode)}: {report.reason[:120]}")
             self._record("execution", "block", report.code, symbol, tf, arm_id=intent.arm_id, bar_time=intent.bar_time,
                          values={"detail": report.reason[:200]})
             return EntryOutcome(True, report.reason, sent=report.attempts > 0, ok=False, base_volume=base_volume,
@@ -176,9 +194,13 @@ class OrdersMixin:
             log.warning("%s: slippage %.1f points > max %.1f; new entries paused for %.0f min", symbol, slippage,
                         self.cfg.max_slippage_points, self.cfg.slippage_pause_minutes)
             self.notifier.send(f"{symbol}: slippage {slippage:.1f} points; entries paused", key=f"slip-{symbol}")
+        self._count_entry(meta)
         volume, risk_money, risk_pct = self._journal_fill(meta, report.filled_volume, report.fill_price,
                                                           report.position_ticket or report.ticket, report.deal,
                                                           slippage, float(request.sl), float(request.tp))
+        if self.audit is not None:
+            self.audit.trade(symbol, str(meta["side"]), volume, report.fill_price, float(request.sl),
+                             float(request.tp), risk_money, report.position_ticket or report.ticket, "OPENED")
         rec = self.engine.journal.get(report.client_id)
         protection = ""
         ticket = report.position_ticket or report.ticket
@@ -227,6 +249,7 @@ class OrdersMixin:
         if ticket and self.registry.trade_by_ticket(int(ticket)) is not None:
             return    # the position was already adopted into the journal
         volume, price = rec.filled_volume or rec.volume, rec.fill_price or rec.price or 0.0
+        self._count_entry(meta)
         self._journal_fill(meta, volume, price, ticket, None, 0.0, float(meta["sl"]), float(meta["tp"]))
         self._record("execution", "pass", "ORDER_OK", rec.symbol, meta.get("timeframe"), arm_id=meta.get("arm_id"),
                      bar_time=meta.get("bar_time"), values={"tier": meta.get("tier"), "volume": volume,
@@ -235,6 +258,16 @@ class OrdersMixin:
         if ticket:
             self.engine.verify_protection(rec, int(ticket), float(meta["sl"]), float(meta["tp"]),
                                           float(meta["point"]), self._close_for_protection)
+
+    def _count_entry(self, meta: Mapping[str, Any]) -> None:
+        """One executed entry for max_trades_per_day. The slices of one split entry count once."""
+        if self.guard is None or int(meta.get("part") or 1) != 1:
+            return
+        count = self.guard.record_entry()
+        limit = self.risk.limits.max_trades_per_day if self.risk is not None else None
+        if limit is not None and count >= limit:
+            log.warning("Daily entry limit reached: %d of max_trades_per_day %d; no new entries until the next "
+                        "trading day", count, limit)
 
     def _close_for_protection(self, position: Any, reason: str) -> bool:
         return self._close_position(position, reason)
@@ -408,6 +441,9 @@ class OrdersMixin:
             exit_price = float(exits[-1].price)
             r = pnl / row.risk_money if row.risk_money > 0 else 0.0
             self.registry.close_trade(row.id, exit_price, pnl, r, "closed at broker")
+            if self.audit is not None:
+                self.audit.trade(row.symbol, row.side, float(row.volume), exit_price, row.sl, row.tp,
+                                 row.risk_money, int(row.ticket), f"CLOSED pnl={pnl:.2f} r={r:.2f}")
             self._settle_tca(int(row.ticket), deals)
             log.info("%s: position %s closed at %s, P&L %.2f (%.2fR, %s)", row.symbol, row.ticket, exit_price, pnl, r,
                      row.tier or "?")
@@ -440,6 +476,7 @@ class OrdersMixin:
                                 deviation=self.cfg.deviation_points, magic=self.cfg.magic, comment=ORDER_COMMENT,
                                 position=int(position.ticket) if self.hedging else None, filling=filling)
 
+        self._audit("close_request", ticket=int(position.ticket), symbol=symbol, lots=close_volume, reason=reason)
         if self.cfg.dry_run:
             log.info("DRY RUN: would close position %s (%s %.2f %s) because: %s", position.ticket,
                      "BUY" if is_buy else "SELL", close_volume, symbol, reason)

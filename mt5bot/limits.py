@@ -14,6 +14,8 @@ MAX_TOTAL_OPEN_RISK_PCT = 4.0
 # Notional exposure per symbol as a multiple of equity (volume * contract * price / equity).
 MAX_SYMBOL_EXPOSURE_X = 10.0
 MAX_DRAWDOWN_FROM_PEAK_PCT = 20.0
+# Entries per trading day, whatever risk_limits.max_trades_per_day says.
+MAX_TRADES_PER_DAY = 50
 
 # Bounds on the SL/TP ATR multiples a strategy may suggest. A signal outside them is rejected.
 MIN_SL_ATR_MULT = 0.5

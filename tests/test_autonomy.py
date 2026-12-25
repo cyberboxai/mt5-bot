@@ -207,7 +207,7 @@ class TestHotReload:
         path = tmp_path / "config.json"
         base = {"state_root": str(tmp_path / "state"), "health_file": str(tmp_path / "health.json"),
                 "kill_switch_file": str(tmp_path / "KILL"), "log_file": str(tmp_path / "bot.log"),
-                "reports_dir": str(tmp_path / "reports"), "trading_hours_server": [0, 24], "account_mode": "auto"}
+                "reports_dir": str(tmp_path / "reports"), "trading_hours_server": [0, 24], "mode": "demo"}
         base.update(cfg)
         path.write_text(json.dumps(base))
         bot = make_bot(cfg=Config.load(path))
@@ -237,11 +237,19 @@ class TestHotReload:
 
     def test_cli_overrides_survive_reload(self, make_bot, tmp_path: Path) -> None:
         bot, path, base = self._bot(make_bot, tmp_path)
-        bot._overrides = {"dry_run": True}
-        bot.cfg = Config.from_dict({**base, "dry_run": True})
+        bot._overrides = {"mode": "dry_run"}             # like cli.main: overrides applied before Bot()
+        bot.base_cfg = bot.cfg = Config.from_dict({**base, "mode": "dry_run"})
         path.write_text(json.dumps({**base, "poll_seconds": 7}))
         bot.apply_config_file()
         assert bot.cfg.dry_run is True and bot.cfg.poll_seconds == 7
+
+    def test_reload_never_changes_the_mode(self, make_bot, tmp_path: Path) -> None:
+        bot, path, base = self._bot(make_bot, tmp_path)
+        live = {**base, "mode": "live", "expected_login": 87654321, "min_balance_usd": 30.0,
+                "risk_limits": {"max_daily_loss_pct": 2.0, "max_trades_per_day": 3}}
+        path.write_text(json.dumps(live))
+        bot.apply_config_file()
+        assert bot.cfg.mode == "demo"                    # mode is a restart key: the running gate stands
 
     def test_reload_decision_notes(self) -> None:
         old = Config(max_drawdown_from_peak_pct=10.0)
@@ -513,9 +521,15 @@ class TestTerminalAndClock:
 
 
 def test_no_secrets_in_config_or_logs(tmp_path: Path) -> None:
-    text = (Path(__file__).resolve().parent.parent / "config.json").read_text()
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "config.example.json").read_text()      # config.json is local and git-ignored
     for word in ("password", "token", "TELEGRAM_BOT_TOKEN", "MT5_PASSWORD"):
         assert word.lower() not in text.lower()
+    # .env.example names the variables but never holds a value
+    for line in (root / ".env.example").read_text().splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            name, _, value = line.partition("=")
+            assert name.strip().isupper() and value.strip() == "", line
 
 
 def test_subprocess_constant_exists() -> None:

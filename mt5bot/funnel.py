@@ -60,7 +60,10 @@ REASONS: dict[str, tuple[str, str, Optional[str]]] = {
     "EXPLORATION_SLOTS_FULL": ("exploration", "vagas de exploração ocupadas", None),
     "EXPLORATION_BUDGET_SPENT": ("budget", "orçamento de exploração esgotado", None),
     "REGIME_INELIGIBLE": ("tier", "braço sem evidência positiva no regime actual", None),
-    "MIN_LOT_EXCEEDS_RISK": ("affordability", "lote mínimo arrisca mais do que o permitido", "min_viable_on"),
+    # No flow-doctor knob: the minimum-lot exception is opt-in (v4.3); only the owner may enable it.
+    "MIN_LOT_EXCEEDS_RISK": ("affordability", "lote mínimo arrisca mais do que o permitido", None),
+    "MAX_TRADES_DAY": ("risk", "número máximo de entradas por dia atingido", None),
+    "BALANCE_FLOOR": ("risk", "saldo abaixo de min_balance_usd", None),
     "MIN_VIABLE_SIZE": ("affordability", "trade no lote mínimo, acima do risco do nível e dentro do limite do perfil",
                         None),
     "INFEASIBLE_SKIP": ("scan", "combinação inviável a este saldo: ignorada antes de contar como sinal", None),
@@ -120,7 +123,8 @@ def knob_for(code: str) -> Optional[str]:
 def risk_reason_code(reason: str) -> str:
     """Map a risk-layer / execution message to a reason code."""
     text = reason.lower()
-    table = (("cost-to-edge", "COST_TO_EDGE"), ("projected margin level", "MARGIN_GUARD"),
+    table = (("min_lot_risk_exceeds_limit", "MIN_LOT_EXCEEDS_RISK"), ("max_trades_per_day", "MAX_TRADES_DAY"),
+             ("min_balance_usd", "BALANCE_FLOOR"), ("cost-to-edge", "COST_TO_EDGE"), ("projected margin level", "MARGIN_GUARD"),
              ("rollover", "ROLLOVER_GUARD"), ("antes do fecho de sexta", "PRE_WEEKEND"),
              ("weekly soft loss limit", "WEEKLY_SOFT_LIMIT"),
              ("trading halted: daily", "HALTED_DAILY"), ("daily loss limit", "HALTED_DAILY"),

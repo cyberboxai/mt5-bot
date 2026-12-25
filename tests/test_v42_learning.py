@@ -530,21 +530,25 @@ OWNER = {
 
 
 class TestMigration:
-    def test_owner_config_migrates_to_real_and_keeps_every_choice(self) -> None:
+    def test_owner_config_migrates_to_dry_run_and_keeps_every_choice(self) -> None:
         migrated, notices = migrate_config_dict(OWNER)
         cfg = Config.from_dict(migrated)
-        assert cfg.account_mode == "real" and cfg.real_money_confirmed is True and cfg.risk_profile == "aggressive"
+        # v4.3: a confirmed real account from v4.2 lands in dry_run; live must be chosen again explicitly
+        assert cfg.mode == "dry_run" and cfg.risk_profile == "aggressive"
+        assert migrated["_legacy_v42"] == {"account_mode": "any", "real_money_confirmed": True}   # as written
         assert "BTCUSD" in cfg.universe.candidates and "symbols" not in migrated and "timeframe" not in migrated
-        assert cfg.tiers.exploration_threshold == -0.05 and cfg.config_version == "4.2"
+        assert cfg.tiers.exploration_threshold == -0.05 and cfg.config_version == "4.3"
         assert any("deprecated" in n for n in notices)
 
     def test_migration_never_turns_on_real_money(self) -> None:
-        migrated, _ = migrate_config_dict({"account_mode": "any", "real_money_confirmed": False})
-        assert migrated["account_mode"] == "auto" and migrated["real_money_confirmed"] is False
+        for old in ({"account_mode": "any", "real_money_confirmed": False}, OWNER):
+            migrated, _ = migrate_config_dict(old)
+            assert migrated["mode"] == "dry_run"
+            assert "account_mode" not in migrated and "real_money_confirmed" not in migrated
 
-    @pytest.mark.parametrize("old,new", [("demo_only", "demo"), ("real_only", "real")])
+    @pytest.mark.parametrize("old,new", [("demo_only", "demo"), ("real_only", "dry_run"), ("auto", "dry_run")])
     def test_old_modes(self, old: str, new: str) -> None:
-        assert migrate_config_dict({"account_mode": old})[0]["account_mode"] == new
+        assert migrate_config_dict({"account_mode": old})[0]["mode"] == new
 
     def test_money_band_is_removed_and_remembered(self) -> None:
         migrated, _ = migrate_config_dict({"tail": {"small_account_equity": 25000}})
@@ -558,12 +562,13 @@ class TestMigration:
         migrated, _ = migrate_config_dict(OWNER)
         backup = apply_migrated(path, migrated, "20261101")
         assert backup.name == "config.json.bak-20261101" and json.loads(backup.read_text()) == OWNER
-        assert Config.load(path).account_mode == "real"
+        assert Config.load(path).mode == "dry_run"
         assert migrate_config_dict(json.loads(path.read_text()))[1] == []
 
     def test_shipped_config_has_every_new_key(self) -> None:
-        data = json.loads((PROJECT / "config.json").read_text(encoding="utf-8"))
-        for key in ("account_mode", "real_money_confirmed", "risk_profile", "universe", "sizing", "budget", "startup",
+        data = json.loads((PROJECT / "config.example.json").read_text(encoding="utf-8"))
+        for key in ("mode", "expected_login", "min_balance_usd", "risk_limits", "risk_profile", "universe", "sizing",
+                    "budget", "startup",
                     "entry_gates", "scaling_gates", "learning", "slo", "capacity"):
             assert key in data
 

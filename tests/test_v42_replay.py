@@ -62,7 +62,10 @@ def seed_arm(reg: Registry, symbol: str, spec: SymbolSpec, bars: np.ndarray, tie
     return arm
 
 
-AGGRESSIVE = Config(risk_profile="aggressive")
+# The v4.2 owner setting, opted in explicitly since v4.3 made the minimum-lot exception opt-in and
+# capped every profile at risk_limits.risk_pct_per_trade (1.0 by default).
+AGGRESSIVE = Config.from_dict({"risk_profile": "aggressive", "sizing": {"min_viable_enabled": True},
+                               "risk_limits": {"risk_pct_per_trade": 2.0}})
 DAY = datetime.fromtimestamp(DAY_START, tz=timezone.utc).date()
 
 
